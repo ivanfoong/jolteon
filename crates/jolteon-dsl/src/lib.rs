@@ -461,8 +461,9 @@ impl Session {
     }
 
     /// Evaluate a `Jolteon-Pipe` script and write PNG directly to `out_path`.
-    /// Automatically uses the constant-memory (`<32 MB`) streaming tiled PNG renderer for >2MP frames (e.g. 4K),
-    /// and the full-buffer cached renderer for <=2MP frames.
+    /// Automatically uses the constant-memory (`<32 MB`) streaming tiled PNG renderer for frames over 2MP
+    /// (Full HD and up, e.g. 4K) that are neither focused nor take a denoiser, bloom, dispersion or
+    /// auto-exposure, and the full-buffer cached renderer for the rest.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn eval_to_png_auto(&mut self, code: &str, strict: bool, out_path: &std::path::Path) -> Result<EvalResult, String> {
         let prev = self.snapshot();
@@ -485,8 +486,8 @@ impl Session {
         let px = self.config.width as u64 * self.config.height as u64;
         let bvh = self.get_or_build_bvh();
         let env = self.get_or_build_env();
-        // Focused path tracing needs the whole frame (dilation, second pass), so it skips streaming.
-        if px > 2_000_000 && self.scene.focus.is_none() {
+        // Focused path tracing and the `pt` post-fx need the whole frame, so they skip streaming.
+        if px > 2_000_000 && self.scene.focus.is_none() && !self.config.pt_needs_whole_frame() {
             let f = std::fs::File::create(out_path)
                 .map_err(|e| format!("create '{}': {e}", out_path.display()))?;
             let writer = std::io::BufWriter::with_capacity(65_536, f);
@@ -600,11 +601,17 @@ impl Session {
         text
     }
 
-    /// Export current scene to PNG file, automatically streaming directly to disk for >2MP resolutions.
+    /// Export current scene to PNG file, automatically streaming directly to disk for >2MP resolutions
+    /// (Full HD and up) that are neither focused nor take a denoiser, bloom, dispersion or auto-exposure.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn export_png_to_path(&mut self, path: &std::path::Path) -> Result<usize, String> {
         let px = self.config.width as u64 * self.config.height as u64;
-        if px > 2_000_000 && self.last_render.is_none() {
+        // Focused path tracing and the `pt` post-fx need the whole frame, as in `eval_to_png_auto`.
+        if px > 2_000_000
+            && self.last_render.is_none()
+            && self.scene.focus.is_none()
+            && !self.config.pt_needs_whole_frame()
+        {
             let bvh = self.get_or_build_bvh();
             let env = self.get_or_build_env();
             let f = std::fs::File::create(path).map_err(|e| e.to_string())?;

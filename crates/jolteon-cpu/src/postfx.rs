@@ -828,6 +828,23 @@ fn tonemap_filmic(c: Vec3) -> Vec3 {
     Vec3::new(channel(c.x), channel(c.y), channel(c.z))
 }
 
+/// One pixel of [`resolve_to_rgba8`]: tonemap, 1-LSB triangular dither, sRGB, `RGBA8`.
+#[inline]
+pub(crate) fn resolve_pixel(raw: Vec3, tm: ToneMapper, exp_scale: f32, x: u32, y: u32, alpha: f32) -> [u8; 4] {
+    let lin = if raw.is_finite() { raw * exp_scale } else { Vec3::ZERO };
+    let mapped = apply_tonemap(lin, tm);
+    let d1 = interleaved_gradient_noise(x, y);
+    let d2 = interleaved_gradient_noise(x + 17, y + 31);
+    let tpdf = (d1 - d2) * (1.0 / 255.0);
+    let sr = fast_linear_to_srgb(mapped.x);
+    let sg = fast_linear_to_srgb(mapped.y);
+    let sb = fast_linear_to_srgb(mapped.z);
+    let r = (sr + tpdf * (sr * 255.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let g = (sg + tpdf * (sg * 255.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let b = (sb + tpdf * (sb * 255.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    [(r * 255.0 + 0.5) as u8, (g * 255.0 + 0.5) as u8, (b * 255.0 + 0.5) as u8, (alpha * 255.0 + 0.5) as u8]
+}
+
 /// Convert scene-referred linear HDR buffer to display-referred 8-bit sRGB RGBA with 1-LSB dithering (parallel rows).
 pub fn resolve_to_rgba8(
     buf: &RenderBuffers,
@@ -853,28 +870,12 @@ pub fn resolve_to_rgba8(
         let row = unsafe { std::slice::from_raw_parts_mut((out_ptr as *mut u8).add(y * w * 4), w * 4) };
         for x in 0..w {
             let idx = y * w + x;
-            let raw = beauty[idx];
-            let lin = if raw.is_finite() { raw * exp_scale } else { Vec3::ZERO };
-            let mapped = apply_tonemap(lin, tm);
-            let d1 = interleaved_gradient_noise(x as u32, y as u32);
-            let d2 = interleaved_gradient_noise(x as u32 + 17, y as u32 + 31);
-            let tpdf = (d1 - d2) * (1.0 / 255.0);
-            let sr = fast_linear_to_srgb(mapped.x);
-            let sg = fast_linear_to_srgb(mapped.y);
-            let sb = fast_linear_to_srgb(mapped.z);
-            let r = (sr + tpdf * (sr * 255.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-            let g = (sg + tpdf * (sg * 255.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-            let b = (sb + tpdf * (sb * 255.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
             let a = if transparent_bg && obj_id[idx] == 0 {
                 0.0
             } else {
                 alpha[idx].clamp(0.0, 1.0)
             };
-            let o = x * 4;
-            row[o] = (r * 255.0 + 0.5) as u8;
-            row[o + 1] = (g * 255.0 + 0.5) as u8;
-            row[o + 2] = (b * 255.0 + 0.5) as u8;
-            row[o + 3] = (a * 255.0 + 0.5) as u8;
+            row[x * 4..x * 4 + 4].copy_from_slice(&resolve_pixel(beauty[idx], tm, exp_scale, x as u32, y as u32, a));
         }
     });
     out

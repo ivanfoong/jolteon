@@ -131,7 +131,7 @@ Every image below is rendered live by `./target/release/jolteon` on Apple M1 Met
   - `pt` (Cycles-Lite): 16×16 Morton megakernel, ZSobol + Owen scrambling, Local RIS + MIS, variance-checked CPU adaptive sampling, shadow catcher, thin-lens DoF, and `MetalRR` ray reconstruction.
 - **Physically Verified OpenPBR v1.1.2 & Tone Mapping:** Energy-conserving EON diffuse + Turquin multi-scattering GGX (`0.9839..1.0001` white-furnace), metallic, clearcoat, transmission, microfiber fuzz, anisotropy, alpha-cutout, EaryChow AgX, Khronos PBR Neutral, ACESFitted, and Dual Kawase bloom.
 - **9-Invariant `--strict` Mathematical Render Oracle:** Checks framing, camera clearance, wall clipping, hero occlusion (naming the exact occluder), exposure (`Y_p50`, black %, blown %), NaN/Inf freedom, and convergence — returning `~95` tokens of compact telemetry so AI agents never fly blind.
-- **Universal Asset Interop & Constant-RAM Codecs:** Pure-Rust loaders for `.glb`/`.gltf` (`forma` Z-up & `hullyeah` conventions), `.obj`, `.stl`, `.usda`, Radiance `.hdr` (RGBE), and `.blend` (Layer 1 native SDNA + Layer 2 cached `--eval-blender`), plus `<10 MB` RSS 4K streaming PNG and OpenEXR 2.0 + Cryptomatte v1.2.0.
+- **Universal Asset Interop & Constant-RAM Codecs:** Pure-Rust loaders for `.glb`/`.gltf` (`forma` Z-up & `hullyeah` conventions), `.obj`, `.stl`, `.usda`, Radiance `.hdr` (RGBE), and `.blend` (Layer 1 native SDNA + Layer 2 cached `--eval-blender`), plus a 4K streaming PNG that holds a band, not the frame (`19 MB` RSS in `pt`, `14 MB` in `fast`), and OpenEXR 2.0 + Cryptomatte v1.2.0.
 
 ---
 
@@ -232,7 +232,7 @@ Reproducible harness: [`bench/bench_metalrr_v7.py`](bench/bench_metalrr_v7.py) �
 crates/
 ├── jolteon-ir/    # Zero-dep #[repr(C)] Scene IR (Z-up meters): OpenPBR v1.1.2 (192 B), Camera, Light, Texture2D
 ├── jolteon-bvh/   # 16-bin SAH BVH2 + Karras-Aila pre-splits -> 128 B BVH4 + WiVe + Woop Tri4SoA (NEON/SSE2/wasm128)
-├── jolteon-cpu/   # Tier 1 Core (0 deps, 0 GPU): realtime + fast + pt, Post-FX, <10 MB 4K PNG, EXR, loaders, oracle
+├── jolteon-cpu/   # Tier 1 Core (0 deps, 0 GPU): realtime + fast + pt, Post-FX, 19 MB 4K streaming PNG, EXR, loaders, oracle
 ├── jolteon-gpu/   # Metal and Vulkan ray queries, MetalSR (552 B), MetalRR (7,080 B) and SHaRC
 ├── jolteon-dsl/   # Declarative Jolteon-Pipe DSL, GBNF grammar, O(1) CoW tx Session
 ├── jolteon-cli/   # `jolteon` CLI + 509-token 4-tool `jolteon-mcp` + `--eval-blender` bridge

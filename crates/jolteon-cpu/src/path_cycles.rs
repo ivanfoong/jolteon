@@ -88,6 +88,78 @@ impl PixelSamples {
         };
         self.relative_error().is_some_and(|error| error < limit)
     }
+
+    /// The error `noise_p95` is read from: the relative error, or under `dark_field` the standard
+    /// error against a fixed signal floor, less what the denoiser is expected to remove.
+    fn report_error(&self, cfg: &RenderConfig) -> f32 {
+        if cfg.dark_field && self.count >= 2 {
+            let even_mean = self.even_sum / self.count.div_ceil(2) as f32;
+            let diff = (self.mean - even_mean).abs();
+            let se = (3.0 * self.variance_of_mean(self.rgb_m2)).sqrt();
+            let sig = (self.mean.x + self.mean.y + self.mean.z).max(0.045);
+            let denoise_atten = match cfg.denoise {
+                jolteon_ir::DenoiseMode::Atrous5x5 => 0.32,
+                jolteon_ir::DenoiseMode::Fast3x3 => 0.55,
+                jolteon_ir::DenoiseMode::Off => 1.0,
+            };
+            (se.max(diff.x + diff.y + diff.z) / sig) * denoise_atten
+        } else {
+            self.relative_error().unwrap_or(1.0)
+        }
+    }
+}
+
+/// `noise_p95` of the band renderer, which cannot hold a frame of errors to sort. Every error above a
+/// rising floor is kept, with room for twice the tail, so the whole-frame `p95` comes out exactly in
+/// `0.4 B` per pixel (`3.3 MB` at 4K).
+pub(crate) struct ErrorTail {
+    /// `p95` is the `rank`-th largest error of the frame.
+    rank: usize,
+    floor: Option<f32>,
+    above: Vec<f32>,
+}
+
+impl ErrorTail {
+    /// For a frame of `n` pixels, which pushes one error each.
+    pub(crate) fn new(n: usize) -> Self {
+        let idx = ((n.max(1) - 1) as f32 * 0.95) as usize;
+        let rank = n.max(1) - idx;
+        Self { rank, floor: None, above: Vec::with_capacity(2 * rank) }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, err: f32) {
+        match self.floor {
+            None => self.above.push(err),
+            Some(f) if err > f => self.above.push(err),
+            Some(_) => {}
+        }
+        if self.above.len() == 2 * self.rank {
+            // Drop the lower half: the upper half holds `rank` errors at or above its smallest, the new
+            // floor, so the floor never rises past the `rank`-th largest error of the frame.
+            let (_, floor, _) = self.above.select_nth_unstable_by(self.rank, |a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let floor = *floor;
+            self.above.retain(|&e| e > floor);
+            self.floor = Some(floor);
+        }
+    }
+
+    /// The `rank`-th largest error pushed: the whole frame's `p95` once the frame has pushed one error
+    /// per pixel of the `n` this was built for.
+    pub(crate) fn p95(&mut self) -> f32 {
+        match self.floor {
+            // At least `rank` errors are at or above the floor and fewer than `rank` above it.
+            Some(floor) if self.above.len() < self.rank => floor,
+            _ if self.above.is_empty() => 0.0,
+            _ => {
+                // With no floor every error pushed is still here, and a frame has `rank` pixels or more.
+                debug_assert!(self.above.len() >= self.rank, "p95 of fewer errors than the rank it was built for");
+                let idx = self.above.len() - self.rank;
+                let (_, &mut p95, _) = self.above.select_nth_unstable_by(idx, |a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                p95
+            }
+        }
+    }
 }
 
 /// Direct-lighting sampling strategy selector (FullMis in production; NeeOnly/BsdfOnly for Veach MIS verification).
@@ -692,21 +764,7 @@ pub fn render_path_cycles_with_mode(
                 if cfg.adaptive_threshold <= 0.0 || pixel_err.is_some_and(|error| error < cfg.adaptive_threshold) {
                     tile_conv += 1;
                 }
-                let report_err = if cfg.dark_field && samples.count >= 2 {
-                    let even_mean = samples.even_sum / samples.count.div_ceil(2) as f32;
-                    let diff = (samples.mean - even_mean).abs();
-                    let se = (3.0 * samples.variance_of_mean(samples.rgb_m2)).sqrt();
-                    let sig = (samples.mean.x + samples.mean.y + samples.mean.z).max(0.045);
-                    let denoise_atten = match cfg.denoise {
-                        jolteon_ir::DenoiseMode::Atrous5x5 => 0.32,
-                        jolteon_ir::DenoiseMode::Fast3x3 => 0.55,
-                        jolteon_ir::DenoiseMode::Off => 1.0,
-                    };
-                    (se.max(diff.x + diff.y + diff.z) / sig) * denoise_atten
-                } else {
-                    pixel_err.unwrap_or(1.0)
-                };
-                tile_errs.push(report_err);
+                tile_errs.push(samples.report_error(cfg));
             }
         }
         tile_stats.lock().unwrap().push((l_energy, e_energy, sh_hits, sh_tests, tile_errs, tile_conv));
@@ -986,8 +1044,8 @@ fn render_path_cycles_focused(
     buf
 }
 
-/// Render a horizontal scanline band `[y0..y1)` of Cycles-Lite Path Tracing directly into compact band buffers
-/// for constant-memory (`<32 MB`) 4K/8K streaming renders.
+/// Render a horizontal scanline band `[y0..y1)` of Cycles-Lite Path Tracing directly into compact band
+/// buffers, so a streamed frame holds a band and its error tail, not the frame.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_path_cycles_band(
     scene: &Scene,
@@ -999,6 +1057,7 @@ pub(crate) fn render_path_cycles_band(
     band_beauty: &mut [Vec3],
     band_alpha: &mut [f32],
     band_obj_id: &mut [u32],
+    band_err: &mut [f32],
     light_energy: &mut [f64],
     env_energy: &mut f64,
     shadow_hits: &mut u64,
@@ -1032,6 +1091,7 @@ pub(crate) fn render_path_cycles_band(
     let b_ptr = band_beauty.as_mut_ptr() as usize;
     let a_ptr = band_alpha.as_mut_ptr() as usize;
     let o_ptr = band_obj_id.as_mut_ptr() as usize;
+    let e_ptr = band_err.as_mut_ptr() as usize;
     let stats = Mutex::new(Vec::<(Vec<f64>, f64, u64, u64, u64)>::new());
 
     parallel_for_chunks(band_h, |dy| {
@@ -1040,6 +1100,7 @@ pub(crate) fn render_path_cycles_band(
         let b_row = unsafe { std::slice::from_raw_parts_mut((b_ptr as *mut Vec3).add(row_off), w) };
         let a_row = unsafe { std::slice::from_raw_parts_mut((a_ptr as *mut f32).add(row_off), w) };
         let o_row = unsafe { std::slice::from_raw_parts_mut((o_ptr as *mut u32).add(row_off), w) };
+        let e_row = unsafe { std::slice::from_raw_parts_mut((e_ptr as *mut f32).add(row_off), w) };
         let mut l_e = vec![0.0f64; scene.lights.len()];
         let mut e_e = 0.0f64;
         let mut sh_h = 0u64;
@@ -1086,6 +1147,7 @@ pub(crate) fn render_path_cycles_band(
             if cfg.adaptive_threshold <= 0.0 || samples.relative_error().is_some_and(|error| error < cfg.adaptive_threshold) {
                 row_conv += 1;
             }
+            e_row[px] = samples.report_error(cfg);
         }
         stats.lock().unwrap().push((l_e, e_e, sh_h, sh_t, row_conv));
     });
@@ -1716,6 +1778,7 @@ mod lens_tests {
 #[cfg(test)]
 mod adaptive_tests {
     use super::*;
+    use jolteon_ir::DenoiseMode;
 
     #[test]
     fn matching_half_means_do_not_hide_chromatic_variance() {
@@ -1788,5 +1851,76 @@ mod adaptive_tests {
             noisy.add(Vec3::splat((i % 2) as f32), false);
         }
         assert!(!noisy.can_stop(0.02, 8));
+    }
+
+    #[test]
+    fn dark_field_error_floors_the_signal_and_asks_less_of_a_denoised_frame() {
+        let mut samples = PixelSamples::default();
+        for i in 0..16 {
+            samples.add(Vec3::splat(if i % 2 == 0 { 0.0 } else { 0.01 }), true);
+        }
+        let mut cfg = RenderConfig { dark_field: true, denoise: DenoiseMode::Off, ..RenderConfig::default() };
+        let raw = samples.report_error(&cfg);
+        cfg.denoise = DenoiseMode::Atrous5x5;
+        assert!((samples.report_error(&cfg) / raw - 0.32).abs() < 1e-6);
+        cfg.denoise = DenoiseMode::Fast3x3;
+        assert!((samples.report_error(&cfg) / raw - 0.55).abs() < 1e-6);
+        cfg.dark_field = false;
+        assert_eq!(samples.report_error(&cfg).to_bits(), samples.relative_error().unwrap().to_bits());
+    }
+
+    fn sorted_p95(errs: &[f32]) -> f32 {
+        let mut all = errs.to_vec();
+        all.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        all[((all.len() - 1) as f32 * 0.95) as usize]
+    }
+
+    #[test]
+    fn error_tail_holds_the_sorted_p95_exactly() {
+        let mut seed = 0x1234_5678u64;
+        let noise: Vec<f32> = (0..100_003)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((seed >> 33) as f32 / (1u64 << 31) as f32).powi(3)
+            })
+            .collect();
+        let noise = &noise[..];
+        for n in [0usize, 1, 2, 7, 40, 1000, 20_000, 100_003] {
+            let streams: Vec<Box<dyn Fn(usize) -> f32>> = vec![
+                Box::new(move |i| noise[i]),
+                Box::new(|i| (i % 7) as f32 * 0.1),
+                Box::new(|_| 1.0),
+                Box::new(|i| (i as f32 / n.max(1) as f32).powi(2)),
+                Box::new(|i| ((n - i) as f32 / n.max(1) as f32).powi(2)),
+                Box::new(|i| if i % 20 == 0 { 0.5 } else { 0.0 }),
+            ];
+            for make in streams {
+                let mut tail = ErrorTail::new(n);
+                let mut errs = Vec::with_capacity(n);
+                for i in 0..n {
+                    let e = make(i);
+                    errs.push(e);
+                    tail.push(e);
+                }
+                assert!(tail.above.len() <= 2 * tail.rank, "{n} pixels: the tail grew past its room");
+                if n >= 20_000 {
+                    assert!(tail.floor.is_some(), "{n} pixels: the floor never rose, so the tail held the frame");
+                }
+                let want = if n == 0 { 0.0 } else { sorted_p95(&errs) };
+                assert_eq!(tail.p95().to_bits(), want.to_bits(), "{n} pixels: p95 differs from the sorted frame");
+            }
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "p95 of fewer errors")]
+    fn error_tail_p95_of_a_partly_pushed_frame_is_a_bug() {
+        // 1000 pixels rank the 51st largest error.
+        let mut tail = ErrorTail::new(1000);
+        for _ in 0..50 {
+            tail.push(0.5);
+        }
+        tail.p95();
     }
 }
