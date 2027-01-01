@@ -490,14 +490,103 @@ inline bool hw_closest(
     thread HitInfo& best,
     bool shadow_ray = false,
     uint ray_mask = MASK_ALL_VISIBLE
+);
+
+constant float SHORT_RANGE = 0.05f;
+
+// Faces at one distance for a ray (co-planar, or met at a corner) come back in an order that changes
+// from one build of the structure to the next, and now and then the intersector returns one a ulp behind
+// another: the nearest face wins, and at one distance the least (instance, primitive) id. The query
+// commits nothing, as a commit hides the faces at or beyond the committed distance, and reads from a few
+// ulp below the distance, as a face at a bound itself is not reported.
+inline bool least_face_above(
+    instance_acceleration_structure accel,
+    float3 o,
+    float3 d,
+    float t_min,
+    float t_max,
+    uint mask,
+    float key_t,
+    uint key_inst,
+    uint key_prim,
+    thread HitInfo& out
 ) {
+    if (!(t_min < t_max)) return false;
     ray r;
     r.origin = o;
     r.direction = d;
     r.min_distance = t_min;
     r.max_distance = t_max;
 
+    intersection_params p;
+    p.assume_geometry_type(geometry_type::triangle);
+    p.force_opacity(forced_opacity::non_opaque);
+    intersection_query<instancing, triangle_data> q(r, accel, mask, p);
+
+    bool found = false;
+    while (q.next()) {
+        if (q.get_candidate_intersection_type() != intersection_type::triangle) continue;
+        uint inst = q.get_candidate_instance_id();
+        uint prim = q.get_candidate_primitive_id();
+        float t = q.get_candidate_triangle_distance();
+        if (t < key_t || (t == key_t && (inst < key_inst || (inst == key_inst && prim <= key_prim)))) continue;
+        if (found && (out.t < t || (out.t == t && (out.inst_id < inst || (out.inst_id == inst && out.prim_id <= prim))))) continue;
+        out.inst_id = inst;
+        out.prim_id = prim;
+        out.t = t;
+        float2 bary = q.get_candidate_triangle_barycentric_coord();
+        out.u = bary.x;
+        out.v = bary.y;
+        found = true;
+    }
+    return found;
+}
+
+inline bool hw_closest(
+    instance_acceleration_structure accel,
+    bool has_alpha_mask,
+    device const GpuVertex* verts,
+    device const uint* tri_indices,
+    device const uint* tri_mats,
+    device const GpuInstance* instances,
+    device const GpuMaterial* mats,
+    device const GpuTexDesc* tex_descs,
+    device const uchar* tex_pixels,
+    float3 o,
+    float3 d,
+    float t_min,
+    float t_max,
+    thread HitInfo& best,
+    bool shadow_ray,
+    uint ray_mask
+) {
     uint mask = shadow_ray ? (ray_mask & MASK_ALL_SHADOW) : ray_mask;
+
+    // The bevel, wear and joint probes cast this short, and a range this short holds few faces: one
+    // commit-less pass over the whole range covers them, at what the long path costs.
+    if (t_max - t_min <= SHORT_RANGE) {
+        float key_t = -1.0f;
+        uint key_inst = 0u, key_prim = 0u;
+        for (int k = 0; k < 8; ++k) {
+            if (!least_face_above(accel, o, d, nextafter(t_min, -INFINITY), t_max, mask, key_t, key_inst, key_prim, best)) break;
+            if (!has_alpha_mask || tri_passes_alpha_mask(best.inst_id, best.prim_id, float2(best.u, best.v), verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels)) {
+                return true;
+            }
+            key_t = best.t + 1e-4f;
+            key_inst = INVALID_PRIM;
+            key_prim = INVALID_PRIM;
+        }
+        best.inst_id = INVALID_PRIM;
+        best.prim_id = INVALID_PRIM;
+        return false;
+    }
+
+    ray r;
+    r.origin = o;
+    r.direction = d;
+    r.min_distance = t_min;
+    r.max_distance = t_max;
+
     intersector<triangle_data, instancing> inter;
     inter.assume_geometry_type(geometry_type::triangle);
     inter.force_opacity(forced_opacity::opaque);
@@ -510,13 +599,43 @@ inline bool hw_closest(
             best.prim_id = INVALID_PRIM;
             return false;
         }
-        if (!has_alpha_mask || tri_passes_alpha_mask(res.instance_id, res.primitive_id, res.triangle_barycentric_coord, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels)) {
-            best.t = res.distance;
-            best.u = res.triangle_barycentric_coord.x;
-            best.v = res.triangle_barycentric_coord.y;
-            best.inst_id = res.instance_id;
-            best.prim_id = res.primitive_id;
-            return true;
+        // The faces at the hit's distance and the few ulp below it, nearest and least id first.
+        float lo = max(res.distance, r.min_distance);
+        for (int e = 0; e < 5; ++e) lo = nextafter(lo, -INFINITY);
+        HitInfo tie;
+        float key_t = -1.0f;
+        uint key_inst = 0u, key_prim = 0u;
+        bool own = false;
+        for (int k = 0; k < 16 && least_face_above(accel, o, d, lo, nextafter(res.distance, INFINITY), mask, key_t, key_inst, key_prim, tie); ++k) {
+            float query_t = tie.t;
+            if (tie.inst_id == res.instance_id && tie.prim_id == res.primitive_id) {
+                tie.t = res.distance;
+                tie.u = res.triangle_barycentric_coord.x;
+                tie.v = res.triangle_barycentric_coord.y;
+                own = true;
+            }
+            if (!has_alpha_mask || tri_passes_alpha_mask(tie.inst_id, tie.prim_id, float2(tie.u, tie.v), verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels)) {
+                best = tie;
+                return true;
+            }
+            // The next pass is keyed on the distance the query reported, as the query's distances order the
+            // faces; the intersector's for the same face may stand an ulp off it.
+            key_t = query_t;
+            key_inst = tie.inst_id;
+            key_prim = tie.prim_id;
+        }
+        if (!own) {
+            // The query did not hand back the intersector's own face: it stands where the intersector put it,
+            // and an alpha mask tests it there.
+            tie.inst_id = res.instance_id;
+            tie.prim_id = res.primitive_id;
+            tie.t = res.distance;
+            tie.u = res.triangle_barycentric_coord.x;
+            tie.v = res.triangle_barycentric_coord.y;
+            if (!has_alpha_mask || tri_passes_alpha_mask(tie.inst_id, tie.prim_id, float2(tie.u, tie.v), verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels)) {
+                best = tie;
+                return true;
+            }
         }
         r.min_distance = res.distance + 1e-4f;
         if (r.min_distance >= r.max_distance) break;
@@ -569,7 +688,27 @@ inline bool hw_occluded(
     for (int s = 0; s < 8; ++s) {
         auto res = inter.intersect(r, accel, alpha_mask);
         if (res.type != intersection_type::triangle) return false;
-        if (tri_passes_alpha_mask(res.instance_id, res.primitive_id, res.triangle_barycentric_coord, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels)) {
+        // The faces at the hit's distance and the few ulp below it, nearest and least id first.
+        float lo = max(res.distance, r.min_distance);
+        for (int e = 0; e < 5; ++e) lo = nextafter(lo, -INFINITY);
+        HitInfo tie;
+        float key_t = -1.0f;
+        uint key_inst = 0u, key_prim = 0u;
+        bool own = false;
+        for (int k = 0; k < 16 && least_face_above(accel, o, d, lo, nextafter(res.distance, INFINITY), alpha_mask, key_t, key_inst, key_prim, tie); ++k) {
+            bool is_own = tie.inst_id == res.instance_id && tie.prim_id == res.primitive_id;
+            own |= is_own;
+            float2 bary = is_own ? res.triangle_barycentric_coord : float2(tie.u, tie.v);
+            if (tri_passes_alpha_mask(tie.inst_id, tie.prim_id, bary, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels)) {
+                return true;
+            }
+            key_t = tie.t;
+            key_inst = tie.inst_id;
+            key_prim = tie.prim_id;
+        }
+        // The query did not hand back the intersector's own face: an alpha mask tests it where the
+        // intersector put it.
+        if (!own && tri_passes_alpha_mask(res.instance_id, res.primitive_id, res.triangle_barycentric_coord, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels)) {
             return true;
         }
         r.min_distance = res.distance + 1e-4f;
