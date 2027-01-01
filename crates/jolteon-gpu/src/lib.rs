@@ -2760,4 +2760,238 @@ mod tests {
             "PT volumetric shaft ({pt_shaft:.3}) should shine clearly above shadowed fog ({pt_shadowed:.3})"
         );
     }
+
+    /// A square of `size` metres in a plane facing a camera at the origin that looks along +Y: `y` metres
+    /// out, its centre `z` above the axis. Its own mesh and object, so one BLAS and one TLAS instance,
+    /// numbered in the order the squares are added.
+    fn facing_square(scene: &mut Scene, id: u32, name: &str, mat: u32, size: f32, y: f32, z: f32) {
+        use jolteon_cpu::fixtures::make_plane;
+        use jolteon_ir::Mat4;
+        let m = scene.add_mesh(make_plane(name, size));
+        let mut obj = SceneObject::new(id, name, m);
+        obj.set_transform(
+            Mat4::from_translation(Vec3::new(0.0, y, z)) * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2),
+        );
+        obj.material_override = Some(mat);
+        scene.objects.push(obj);
+    }
+
+    /// A matte material, under an alpha mask of the given opacity where `mask` is `Some`.
+    fn matte(scene: &mut Scene, name: &str, base_color: [f32; 3], mask: Option<f32>) -> u32 {
+        let mut p = OpenPbrParams::default();
+        p.base_color = base_color;
+        p.specular_weight = 0.0;
+        if let Some(opacity) = mask {
+            p.flags |= jolteon_ir::LOBE_ALPHA_MASK;
+            p.alpha_cutoff = 0.5;
+            p.opacity = opacity;
+        }
+        scene.add_material(Material::from_pbr(name, p))
+    }
+
+    /// A camera at the origin looking along +Y, up +Z, a 50 mm lens on a 36 mm sensor, in a black room.
+    fn facing_camera(scene: &mut Scene) {
+        scene.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
+        scene.camera.pos = Vec3::ZERO;
+        scene.camera.target = Vec3::new(0.0, 10.0, 0.0);
+        scene.camera.up = Vec3::Z;
+        scene.camera.fov_y_deg = 39.6;
+    }
+
+    /// 63x63 at one sample without the denoiser, for `pt` and for `fast`: a square a metre across at five
+    /// metres covers some 289 px, and each render uploads the scene anew, so each is a new build.
+    fn tie_render_configs() -> [RenderConfig; 2] {
+        [RenderEngineKind::Path, RenderEngineKind::Fast].map(|engine| RenderConfig {
+            width: 63,
+            height: 63,
+            engine,
+            spp: 1,
+            denoise: jolteon_ir::DenoiseMode::Off,
+            strict: false,
+            seed: 42,
+            ..RenderConfig::default()
+        })
+    }
+
+    fn pixels_of(out: &jolteon_cpu::RenderOutput, id: u32) -> usize {
+        out.buffers.obj_id.iter().filter(|&&o| o == id).count()
+    }
+
+    /// Metal's `hw_closest` breaks a tie by the rule. Of two squares in one plane five metres out, the one
+    /// made first, the least (instance, primitive) id at one distance, is returned on every build, in `pt`
+    /// as in `fast`; three ulp apart, the nearer one is returned though it was made second. One ulp apart
+    /// is not held: there the distances are the hardware's to report, and on an M5 Ultra the square made
+    /// first wins 54 of 289 px a ulp behind the other and 3 two ulp behind. Before the rule the
+    /// intersector's own pick stood, and on the studio's sets it changed from one build to the next.
+    #[test]
+    fn gpu_closest_hit_breaks_ties_by_least_id() {
+        let Some(ctx) = test_gpu_context() else { return };
+        const Y: f32 = 5.0;
+        const ULP: f32 = 4.76837158e-7;
+        for cfg in tie_render_configs() {
+            for (y_first, y_second, winner) in [(Y, Y, 1u32), (Y + 3.0 * ULP, Y, 2u32)] {
+                let mut scene = Scene::default();
+                facing_camera(&mut scene);
+                let red = matte(&mut scene, "red", [0.8, 0.1, 0.1], None);
+                let blue = matte(&mut scene, "blue", [0.1, 0.1, 0.8], None);
+                facing_square(&mut scene, 1, "first", red, 1.0, y_first, 0.0);
+                facing_square(&mut scene, 2, "second", blue, 1.0, y_second, 0.0);
+                let loser = 3 - winner;
+                let albedo = if winner == 1 { Vec3::new(0.8, 0.1, 0.1) } else { Vec3::new(0.1, 0.1, 0.8) };
+                for _ in 0..16 {
+                    let out = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU render of two squares in one plane");
+                    assert!(
+                        pixels_of(&out, winner) >= 200,
+                        "{:?}, squares at {y_first} and {y_second}: the square that must win covers {} px",
+                        cfg.engine,
+                        pixels_of(&out, winner)
+                    );
+                    assert_eq!(
+                        pixels_of(&out, loser),
+                        0,
+                        "{:?}, squares at {y_first} and {y_second}: the other square is returned",
+                        cfg.engine
+                    );
+                    let centre = out.buffers.albedo[31 * 63 + 31];
+                    assert!(
+                        (centre - albedo).abs().max_elem() < 0.05,
+                        "{:?}, squares at {y_first} and {y_second}: centre albedo {centre:?}, not the winner's {albedo:?}",
+                        cfg.engine
+                    );
+                }
+            }
+        }
+    }
+
+    /// The rule holds through an alpha mask. Of two squares in one plane, one cut out whole and one whole,
+    /// the camera sees the whole one, whichever was made first and on every build of the structure, in `pt`
+    /// as in `fast`. Before the rule, where the intersector handed back the cut-out square, the step past
+    /// its hit left the other at the same distance behind it, and the pixel met the sky.
+    #[test]
+    fn gpu_alpha_mask_at_a_tie_passes_to_the_co_planar_face() {
+        let Some(ctx) = test_gpu_context() else { return };
+        for cfg in tie_render_configs() {
+            for cut_out_first in [false, true] {
+                let mut scene = Scene::default();
+                facing_camera(&mut scene);
+                let whole = matte(&mut scene, "whole", [0.1, 0.8, 0.1], None);
+                let cut_out = matte(&mut scene, "cut_out", [0.8, 0.1, 0.8], Some(0.0));
+                let (whole_id, cut_id) = if cut_out_first {
+                    facing_square(&mut scene, 1, "cut_out", cut_out, 1.0, 5.0, 0.0);
+                    facing_square(&mut scene, 2, "whole", whole, 1.0, 5.0, 0.0);
+                    (2, 1)
+                } else {
+                    facing_square(&mut scene, 1, "whole", whole, 1.0, 5.0, 0.0);
+                    facing_square(&mut scene, 2, "cut_out", cut_out, 1.0, 5.0, 0.0);
+                    (1, 2)
+                };
+                for _ in 0..16 {
+                    let out = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU render of a cut-out square on a whole one");
+                    assert!(
+                        pixels_of(&out, whole_id) >= 200,
+                        "{:?}, cut-out square made {}: the whole square covers {} px",
+                        cfg.engine,
+                        if cut_out_first { "first" } else { "second" },
+                        pixels_of(&out, whole_id)
+                    );
+                    assert_eq!(
+                        pixels_of(&out, cut_id),
+                        0,
+                        "{:?}, cut-out square made {}: it is seen",
+                        cfg.engine,
+                        if cut_out_first { "first" } else { "second" }
+                    );
+                }
+            }
+        }
+    }
+
+    /// The rule holds through an alpha mask for a shadow too. Two squares in one plane between a light and
+    /// the floor, both under a mask and one cut out whole, throw the shadow of the whole one, whichever was
+    /// made first and on every build of the structure, in `pt` as in `fast`. Before the rule, where the
+    /// intersector handed back the cut-out square, the step past its hit let the light through.
+    #[test]
+    fn gpu_alpha_mask_at_a_tie_casts_the_shadow_of_its_neighbour() {
+        use jolteon_cpu::fixtures::make_plane;
+        use jolteon_ir::Mat4;
+        let Some(ctx) = test_gpu_context() else { return };
+        for cfg in tie_render_configs() {
+            for cut_out_first in [false, true] {
+                let mut scene = Scene::default();
+                facing_camera(&mut scene);
+                scene.camera.pos = Vec3::new(0.0, -3.0, 2.0);
+                scene.camera.target = Vec3::ZERO;
+                scene.camera.fov_y_deg = 40.0;
+                let floor_mat = matte(&mut scene, "floor", [0.8; 3], None);
+                let m = scene.add_mesh(make_plane("floor", 6.0));
+                let mut floor = SceneObject::new(10, "floor", m);
+                floor.material_override = Some(floor_mat);
+                scene.objects.push(floor);
+                scene.lights.push(Light::area_rect(
+                    "lamp",
+                    Vec3::new(0.0, 0.0, 6.0),
+                    Vec3::ZERO,
+                    0.2,
+                    0.2,
+                    Vec3::ONE,
+                    300.0,
+                ));
+                let lit = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU render of the lit floor").buffers.beauty[31 * 63 + 31].luminance() as f64;
+                assert!(lit > 0.05, "{:?}: the floor under the lamp is lit, got {lit:.4}", cfg.engine);
+                let whole = matte(&mut scene, "whole", [0.8; 3], Some(1.0));
+                let cut_out = matte(&mut scene, "cut_out", [0.8; 3], Some(0.0));
+                let made = if cut_out_first { [(1, cut_out), (2, whole)] } else { [(1, whole), (2, cut_out)] };
+                for (id, mat) in made {
+                    let m = scene.add_mesh(make_plane("square", 1.0));
+                    let mut obj = SceneObject::new(id, "square", m);
+                    obj.set_transform(Mat4::from_translation(Vec3::new(0.0, 0.0, 3.0)));
+                    obj.material_override = Some(mat);
+                    scene.objects.push(obj);
+                }
+                for _ in 0..8 {
+                    let out = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU render of the floor under two squares");
+                    let shadowed = out.buffers.beauty[31 * 63 + 31].luminance() as f64;
+                    assert!(
+                        shadowed < lit * 0.02,
+                        "{:?}, cut-out square made {}: the floor under both squares is in shadow, got {shadowed:.4} against {lit:.4} lit",
+                        cfg.engine,
+                        if cut_out_first { "first" } else { "second" }
+                    );
+                }
+            }
+        }
+    }
+
+    /// The rule reads a few ulp and no more. A decal a tenth of a millimetre before a wall and a pane three
+    /// centimetres before a square keep the hit against the lesser id behind them, the pane with its own
+    /// distance, in `pt` as in `fast`.
+    #[test]
+    fn gpu_decal_and_pane_before_a_lesser_id_keep_the_hit() {
+        let Some(ctx) = test_gpu_context() else { return };
+        for cfg in tie_render_configs() {
+            let mut scene = Scene::default();
+            facing_camera(&mut scene);
+            let wall = matte(&mut scene, "wall", [0.8; 3], None);
+            let decal = matte(&mut scene, "decal", [0.8, 0.1, 0.1], None);
+            facing_square(&mut scene, 1, "wall", wall, 2.0, 5.0, 0.0);
+            facing_square(&mut scene, 2, "decal", decal, 0.5, 5.0 - 1e-4, 0.75);
+            let out = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU render of a decal on a wall");
+            assert!(pixels_of(&out, 2) >= 36, "{:?}: the decal covers {} px", cfg.engine, pixels_of(&out, 2));
+            assert!(pixels_of(&out, 1) >= 1000, "{:?}: the wall covers {} px", cfg.engine, pixels_of(&out, 1));
+
+            let mut scene = Scene::default();
+            facing_camera(&mut scene);
+            let square = matte(&mut scene, "square", [0.8, 0.1, 0.1], None);
+            let pane = matte(&mut scene, "pane", [0.1, 0.1, 0.8], None);
+            facing_square(&mut scene, 1, "square", square, 1.0, 5.0, 0.0);
+            facing_square(&mut scene, 2, "pane", pane, 0.5, 4.97, 0.0);
+            let out = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU render of a pane before a square");
+            let centre = 31 * 63 + 31;
+            assert!(pixels_of(&out, 2) >= 36, "{:?}: the pane covers {} px", cfg.engine, pixels_of(&out, 2));
+            assert!(pixels_of(&out, 1) >= 150, "{:?}: the square covers {} px round the pane", cfg.engine, pixels_of(&out, 1));
+            assert_eq!(out.buffers.obj_id[centre], 2, "{:?}: the pane is before the square at the centre", cfg.engine);
+            let depth = out.buffers.depth[centre];
+            assert!((depth - 4.97).abs() < 2e-4, "{:?}: the pane's hit is at its own distance, got {depth:.6}", cfg.engine);
+        }
+    }
 }
