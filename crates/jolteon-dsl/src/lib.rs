@@ -16,26 +16,26 @@ use jolteon_cpu::oracle::probe_pixel;
 use jolteon_cpu::realtime::TemporalHistory;
 use jolteon_cpu::{render_contact_sheet, RenderOutput};
 use jolteon_ir::{
-    kelvin_to_rgb, DecalAnchor, DecalLayer, DecalPreset, DenoiseMode, DisplaceSpec, EnvPreset,
+    kelvin_to_rgb, Camera, DecalAnchor, DecalLayer, DecalPreset, DenoiseMode, DisplaceSpec, EnvPreset,
     GrainKind, Light, LightKind, Mat4, Material, OpenPbrParams, RenderConfig, RenderEngineKind,
     Scene, SceneObject, SurfaceDetail, Texture2D, TextureMapping, ToneMapper, UvTransform, Vec3,
     WearSubstrate, PI,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Compact ~340-token language specification (`jolteon spec`).
 pub fn spec_text() -> &'static str {
     r#"Jolteon-Pipe v0.1 (Z-up meters; solo or paired with forma/hullyeah .glb/.usda/.obj/.stl/.blend)
 Sources:
   import("path.glb|obj|stl|usda|blend", as="hero")
-  box(sx, sy, sz, z0=) | sphere(r, z0=) | cyl(r, h, z0=) | torus(R, r, z0=) | plane(size)
-  studio_cyclorama(size=20, color=(0.14,0.15,0.17), rough=0.85) | flag_card("neg", size=(0.4,0.4)) | aim(hero, az=-90, el=20, dist=0.18)
+  box(sx, sy, sz, z0=) | sphere(r, z0=) | cyl(r, h, z0=) | torus(R, r, z0=) | plane(size)  # each may open with its name: sphere("hero", r=0.55)
+  studio_cyclorama("stage", size=20, color=(0.14,0.15,0.17), rough=0.85) | flag_card("neg", size=(0.4,0.4)) | aim(hero, az=-90, el=20, dist=0.18)
 Object Pipe (|):
-  mat("preset_or_name", from="existing_material", base=(r,g,b), metallic=, rough=, aniso=, ior=, trans=, dispersion=, bevel_mm=, finish="cast_stipple"|"bead_blast"|"foil_crinkle", bump_mm=, grain_mm=, smudge=, edge_wear=, wear_mm=, wear_bias=(x,y,z), substrate="auto"|"metal"|"polymer", cavity=, joint_grime=, joint_mm=, dust=, dust_color=, scratches=, scratch_mm=, collimated=(ax,ay,az), eyebox_deg=, speckle=, speckle_mm=, normal_map=, disp_map=, disp_mm=, triplanar_mm=, shader="..." or shader_file="path.surface", coat=, coat_rough=, fuzz=, irid=, emission=)
+  mat("preset_or_name", from="existing_material", base=(r,g,b), metallic=, rough=, aniso=, ior=, trans=, dispersion=, bevel_mm=, finish="cast_stipple"|"bead_blast"|"foil_crinkle", bump_mm=, grain_mm=, smudge=, edge_wear=, wear_mm=, wear_bias=(x,y,z), substrate="auto"|"metal"|"polymer", cavity=, joint_grime=, joint_mm=, dust=, dust_color=, scratches=, scratch_mm=, collimated=(ax,ay,az), eyebox_deg=, speckle=, speckle_mm=, normal_map=, disp_map=, disp_mm=, triplanar_mm=, shader="..." or shader_file="path.surface", coat=, coat_rough=, fuzz=, fuzz_color=(r,g,b), irid=, emission=)
   displace(mm=0.03, finish="cast_stipple", grain_mm=0.32, map="height.png", edge_mm=0.6, max_tris=180000)
   decal("anchor_name", map="art.png", preset="foil_sticker"|"silkscreen", peel=0.35, scuff=0.45, crinkle=0.45, thickness_mm=0.08, rough=0.32, opacity=1.0)
   Surface shaders: assignments to base, rough, metallic, coat, ior, dispersion, trans_color, emission; inputs pos, normal, uv. Example: grain=noise(pos*6); rough=0.1+0.5*grain
-  place(x=, y=, z=) | ground(z=0) | move(x,y,z) | rot(rx,ry,rz) | scale(s)
+  place(x=, y=, z=) | place(x, y, z) | place(z) | ground(z=0) | move(x,y,z) | rot(rx,ry,rz) | scale(s)
   shadow_catcher(true|false) | hero(true|false) | camera_visible(true|false)
 Lighting & Environment:
   env("studio_soft"|"studio_3point"|"product_dark_rim"|"arch_overcast"|"clear_day_sky"|"golden_hour_sky"|"sky"|"path.exr|.hdr|.png|.jpg", ev=0, rot=0, bg_blur=0, bg_ev=0, sun_el=42, sun_az=35)
@@ -49,8 +49,8 @@ Meter:
   -> lux per light + env (+ bounce), EV100 (ISO 2720 flat, C=250), ev_hint (render ev putting 18% grey at 0.18)
 Camera & Render:
   focus(parts="a,b", tags="top,side", lineage=(3,7), context_spp=4, dilate=1) | focus(off)  # pt only: full spp where paths touch the focus (Sculta --provenance .glb)
-  camera(fov=45, lens=, fstop=0, focus=, shift=(sx,sy), pos=(x,y,z), target=(x,y,z)) | frame(hero, fill=0.72, az=32, el=22) | focus_on(part)
-  render(engine="realtime"|"fast"|"pt", res=(512,512), spp=16, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"off", ev=0, auto_ev=false, bloom=0.03, lens_dirt=0, dispersion=0, ssr=true, ssilvb=true, transparent=false, dark_field=false, crop=false, include_hulls=false, lod=0, seed=42, adaptive=0.02, strict=true)"#
+  camera(fov=45, lens=, fstop=0, focus=m|hero, shift=(sx,sy), pos=(x,y,z), target=(x,y,z)) | frame(hero, fill=0.72, az=32, el=22) | focus_on(part)
+  render(cam, engine="realtime"|"fast"|"pt", res=(512,512), spp=16, taa=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx"|"agx_punchy"|"pbr_neutral"|"aces"|"standard", denoise="atrous"|"fast"|"off", ev=0, auto_ev=false, bloom=0.03, lens_dirt=0, dispersion=0, ssr=true, ssilvb=true, transparent=false, dark_field=false, crop=false, include_hulls=false, lod=0, seed=42, adaptive=0.02, strict=true)"#
 }
 
 /// GBNF grammar for constrained decoding (`jolteon spec --gbnf`).
@@ -75,6 +75,9 @@ struct SessionSnapshot {
     scene: Scene,
     config: RenderConfig,
     vars: BTreeMap<String, Vec<usize>>,
+    cameras: BTreeMap<String, Camera>,
+    focus_on: Option<String>,
+    lights_with_pos: BTreeSet<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +103,16 @@ pub struct Session {
     pub base_dir: Option<std::path::PathBuf>,
     /// `incident()` readings taken by the script being evaluated, appended to its summary.
     meter_notes: Vec<String>,
+    /// The cameras a script made, by the variable it bound them to: `cam = camera(...) | frame(...)`,
+    /// for `render(cam, ...)`, which renders with that camera wherever a later one stood.
+    cameras: BTreeMap<String, Camera>,
+    /// The thing `camera(focus=thing)` names; the camera is focused on it once the script has set it
+    /// where it stands, before the render, as `frame(...)` moves it after `camera(...)`.
+    focus_on: Option<String>,
+    /// The lights whose call gave `pos=`, for what `aim` says of them.
+    lights_with_pos: BTreeSet<usize>,
+    /// Whether `aim` has said of a point in the script being evaluated: it says once a script.
+    aim_noted: bool,
 }
 
 fn scene_geom_fingerprint(scene: &Scene, cfg: &RenderConfig) -> u64 {
@@ -193,6 +206,10 @@ impl Session {
             last_render: None,
             last_probe_summary: None,
             meter_notes: Vec::new(),
+            cameras: BTreeMap::new(),
+            focus_on: None,
+            lights_with_pos: BTreeSet::new(),
+            aim_noted: false,
             temporal: TemporalHistory::new(),
             cached_bvh: None,
             cached_env: None,
@@ -255,13 +272,32 @@ impl Session {
     }
 
     fn snapshot(&self) -> SessionSnapshot {
-        SessionSnapshot { scene: self.scene.clone(), config: self.config, vars: self.vars.clone() }
+        SessionSnapshot {
+            scene: self.scene.clone(),
+            config: self.config,
+            vars: self.vars.clone(),
+            cameras: self.cameras.clone(),
+            focus_on: self.focus_on.clone(),
+            lights_with_pos: self.lights_with_pos.clone(),
+        }
     }
 
     fn restore(&mut self, snap: SessionSnapshot) {
         self.scene = snap.scene;
         self.config = snap.config;
         self.vars = snap.vars;
+        self.cameras = snap.cameras;
+        self.focus_on = snap.focus_on;
+        self.lights_with_pos = snap.lights_with_pos;
+    }
+
+    /// Focus the camera on the thing `camera(focus=thing)` named, now that the script has put the camera
+    /// where it stands. A name unknown to the scene fails as `focus_on` does.
+    fn settle_focus_on(&mut self) -> Result<(), String> {
+        if let Some(name) = self.focus_on.clone() {
+            self.focus_camera_on(&name, 0.0)?;
+        }
+        Ok(())
     }
 
     pub fn checkpoint(&mut self, tag: &str) {
@@ -292,6 +328,9 @@ impl Session {
         self.scene = Scene::default();
         self.config = RenderConfig::default();
         self.vars.clear();
+        self.cameras.clear();
+        self.focus_on = None;
+        self.lights_with_pos.clear();
         self.last_render = None;
         self.last_probe_summary = None;
         self.cached_bvh = None;
@@ -342,11 +381,12 @@ impl Session {
         self.history.push(prev.clone());
         self.config.strict = strict;
         self.meter_notes.clear();
+        self.aim_noted = false;
 
         let statements = merge_multiline_statements(code);
         let mut did_render = false;
-        for stmt in &statements {
-            if let Err(e) = self.exec_stmt(stmt, &mut did_render, None) {
+        for (line, stmt) in &statements {
+            if let Err(e) = self.exec_stmt(*line, stmt, &mut did_render, None) {
                 if strict {
                     self.restore(prev);
                     self.history.pop();
@@ -355,6 +395,13 @@ impl Session {
             }
         }
 
+        if let Err(e) = self.settle_focus_on() {
+            if strict {
+                self.restore(prev);
+                self.history.pop();
+            }
+            return EvalResult { ok: false, summary: format!("ERR [dsl] {e}"), rendered: false };
+        }
         let bvh = self.get_or_build_bvh();
         let env = self.get_or_build_env();
         let out = jolteon_cpu::render_scene_with_cache(&self.scene, &bvh, &env, &self.config, &mut self.temporal);
@@ -442,10 +489,12 @@ impl Session {
     fn probe_script(&mut self, code: &str, strict: bool, preload: Option<&std::path::Path>) -> Result<EvalResult, String> {
         self.config.strict = strict;
         self.meter_notes.clear();
+        self.aim_noted = false;
         let mut did_render = false;
-        for stmt in merge_multiline_statements(code) {
-            self.exec_stmt(&stmt, &mut did_render, preload).map_err(|e| format!("ERR [dsl] {e}"))?;
+        for (line, stmt) in merge_multiline_statements(code) {
+            self.exec_stmt(line, &stmt, &mut did_render, preload).map_err(|e| format!("ERR [dsl] {e}"))?;
         }
+        self.settle_focus_on().map_err(|e| format!("ERR [dsl] {e}"))?;
 
         let bvh = self.get_or_build_bvh();
         let env = self.get_or_build_env();
@@ -470,17 +519,25 @@ impl Session {
         self.history.push(prev.clone());
         self.config.strict = strict;
         self.meter_notes.clear();
+        self.aim_noted = false;
 
         let statements = merge_multiline_statements(code);
         let mut did_render = false;
-        for stmt in &statements {
-            if let Err(e) = self.exec_stmt(stmt, &mut did_render, None) {
+        for (line, stmt) in &statements {
+            if let Err(e) = self.exec_stmt(*line, stmt, &mut did_render, None) {
                 if strict {
                     self.restore(prev);
                     self.history.pop();
                 }
                 return Ok(EvalResult { ok: false, summary: format!("ERR [dsl] {e}"), rendered: false });
             }
+        }
+        if let Err(e) = self.settle_focus_on() {
+            if strict {
+                self.restore(prev);
+                self.history.pop();
+            }
+            return Ok(EvalResult { ok: false, summary: format!("ERR [dsl] {e}"), rendered: false });
         }
 
         let px = self.config.width as u64 * self.config.height as u64;
@@ -542,17 +599,25 @@ impl Session {
         self.history.push(prev.clone());
         self.config.strict = strict;
         self.meter_notes.clear();
+        self.aim_noted = false;
 
         let statements = merge_multiline_statements(code);
         let mut did_render = false;
-        for stmt in &statements {
-            if let Err(e) = self.exec_stmt(stmt, &mut did_render, None) {
+        for (line, stmt) in &statements {
+            if let Err(e) = self.exec_stmt(*line, stmt, &mut did_render, None) {
                 if strict {
                     self.restore(prev);
                     self.history.pop();
                 }
                 return EvalResult { ok: false, summary: format!("ERR [dsl] {e}"), rendered: false };
             }
+        }
+        if let Err(e) = self.settle_focus_on() {
+            if strict {
+                self.restore(prev);
+                self.history.pop();
+            }
+            return EvalResult { ok: false, summary: format!("ERR [dsl] {e}"), rendered: false };
         }
 
         let out = match render_fn(&self.scene, &self.config, &mut self.temporal) {
@@ -657,7 +722,7 @@ impl Session {
         render_contact_sheet(&self.scene, &self.config, kind)
     }
 
-    fn exec_stmt(&mut self, stmt: &str, did_render: &mut bool, preload: Option<&std::path::Path>) -> Result<(), String> {
+    fn exec_stmt(&mut self, line: usize, stmt: &str, did_render: &mut bool, preload: Option<&std::path::Path>) -> Result<(), String> {
         let s = stmt.trim();
         if s.is_empty() || s.starts_with('#') || s.starts_with("//") { return Ok(()); }
 
@@ -671,26 +736,33 @@ impl Session {
         // Split top-level `+` (e.g. `rig = env(...) + area_light(...) | aim(...) + ...`)
         let add_terms = split_top_level(rhs, '+');
         let mut collected_objs: Vec<usize> = Vec::new();
+        let mut camera_var: Option<String> = None;
         for term in add_terms {
             let pipes = split_top_level(term.trim(), '|');
             if pipes.is_empty() { continue; }
-            let mut active_target = self.eval_head(pipes[0].trim(), lhs_var.as_deref(), did_render, preload)?;
+            let mut active_target = self.eval_head(line, pipes[0].trim(), lhs_var.as_deref(), did_render, preload)?;
             for stage in &pipes[1..] {
-                self.eval_pipe(stage.trim(), &mut active_target)?;
+                self.eval_pipe(line, stage.trim(), &mut active_target)?;
             }
-            if let PipeTarget::Objects(ids) = active_target {
-                collected_objs.extend(ids);
+            match &active_target {
+                PipeTarget::Objects(ids) => collected_objs.extend(ids.iter().copied()),
+                // `cam = camera(...) | frame(...)`: the camera as the whole statement leaves it.
+                PipeTarget::Camera => camera_var = lhs_var.clone(),
+                PipeTarget::None | PipeTarget::Light(_) => {}
             }
         }
         if let Some(vname) = lhs_var {
             if !collected_objs.is_empty() {
-                self.vars.insert(vname, collected_objs);
+                self.vars.insert(vname.clone(), collected_objs);
+            }
+            if camera_var.as_deref() == Some(vname.as_str()) {
+                self.cameras.insert(vname, self.scene.camera);
             }
         }
         Ok(())
     }
 
-    fn eval_head(&mut self, expr: &str, lhs_var: Option<&str>, did_render: &mut bool, preload: Option<&std::path::Path>) -> Result<PipeTarget, String> {
+    fn eval_head(&mut self, line: usize, expr: &str, lhs_var: Option<&str>, did_render: &mut bool, preload: Option<&std::path::Path>) -> Result<PipeTarget, String> {
         // Existing variable name? e.g. `hero | mat(...) | place(z=0)`
         if !expr.contains('(') {
             if let Some(ids) = self.vars.get(expr).cloned() {
@@ -703,8 +775,22 @@ impl Session {
         }
 
         let (fname, args) = parse_call(expr)?;
-        let alias = args.str_kw("as").or(lhs_var).unwrap_or(fname).to_string();
+        // A source may open with its name, `sphere("hero", r=0.55)`, as the lights do; else it is named by
+        // `as=`, by the variable it is bound to, or by the call.
+        let name_first = if names_first(fname) { args.take_name() } else { None };
+        let name = args.str_kw("as").or(name_first).or(lhs_var).unwrap_or(fname).to_string();
+        let var = args.str_kw("as").or(lhs_var).unwrap_or(fname).to_string();
+        let out = self.eval_call(line, fname, &args, &name, &var, did_render, preload);
+        if out.is_ok() {
+            if let Some(unread) = args.unread(fname) {
+                return Err(format!("line {line}: {unread}"));
+            }
+        }
+        out
+    }
 
+    /// One call at the head of a statement, read through `args`; see `CallArgs` for what is refused after.
+    fn eval_call(&mut self, line: usize, fname: &str, args: &CallArgs, name: &str, var: &str, did_render: &mut bool, preload: Option<&std::path::Path>) -> Result<PipeTarget, String> {
         match fname {
             "import" | "load" => {
                 let path = args.str_pos(0).or_else(|| args.str_kw("path")).ok_or("import: missing path")?;
@@ -724,8 +810,8 @@ impl Session {
                             return Err(format!("'{path}' is already in load_path; omit load_path and retry the import"));
                         }
                     }
-                    let objs = load_scene_path(&mut self.scene, &resolved, &alias)?;
-                    self.vars.insert(alias.clone(), objs.clone());
+                    let objs = load_scene_path(&mut self.scene, &resolved, name)?;
+                    self.vars.insert(var.to_string(), objs.clone());
                     Ok(PipeTarget::Objects(objs))
                 }
                 #[cfg(target_arch = "wasm32")]
@@ -738,36 +824,36 @@ impl Session {
                 let sx = args.f32_pos(0).or_else(|| args.f32_kw("sx")).unwrap_or(1.0);
                 let sy = args.f32_pos(1).or_else(|| args.f32_kw("sy")).unwrap_or(sx);
                 let sz = args.f32_pos(2).or_else(|| args.f32_kw("sz")).unwrap_or(sx);
-                let mid = self.scene.add_mesh(make_box(&alias, sx, sy, sz));
-                let oi = self.spawn_obj(&alias, mid, &args, true);
+                let mid = self.scene.add_mesh(make_box(name, sx, sy, sz));
+                let oi = self.spawn_obj(name, mid, args, true);
                 Ok(PipeTarget::Objects(vec![oi]))
             }
             "sphere" => {
                 let r = args.f32_pos(0).or_else(|| args.f32_kw("r")).unwrap_or(0.5);
                 let segs = args.f32_kw("segs").unwrap_or(32.0) as u32;
-                let mid = self.scene.add_mesh(make_sphere(&alias, r, segs, segs / 2));
-                let oi = self.spawn_obj(&alias, mid, &args, true);
+                let mid = self.scene.add_mesh(make_sphere(name, r, segs, segs / 2));
+                let oi = self.spawn_obj(name, mid, args, true);
                 Ok(PipeTarget::Objects(vec![oi]))
             }
             "cyl" | "cylinder" => {
                 let r = args.f32_pos(0).or_else(|| args.f32_kw("r")).unwrap_or(0.5);
                 let h = args.f32_pos(1).or_else(|| args.f32_kw("h")).unwrap_or(1.0);
                 let segs = args.f32_kw("segs").unwrap_or(32.0) as u32;
-                let mid = self.scene.add_mesh(make_cylinder(&alias, r, h, segs));
-                let oi = self.spawn_obj(&alias, mid, &args, true);
+                let mid = self.scene.add_mesh(make_cylinder(name, r, h, segs));
+                let oi = self.spawn_obj(name, mid, args, true);
                 Ok(PipeTarget::Objects(vec![oi]))
             }
             "torus" => {
                 let mr = args.f32_pos(0).or_else(|| args.f32_kw("R")).unwrap_or(0.6);
                 let tr = args.f32_pos(1).or_else(|| args.f32_kw("r")).unwrap_or(0.2);
-                let mid = self.scene.add_mesh(make_torus(&alias, mr, tr, 36, 20));
-                let oi = self.spawn_obj(&alias, mid, &args, true);
+                let mid = self.scene.add_mesh(make_torus(name, mr, tr, 36, 20));
+                let oi = self.spawn_obj(name, mid, args, true);
                 Ok(PipeTarget::Objects(vec![oi]))
             }
             "plane" => {
                 let sz = args.f32_pos(0).or_else(|| args.f32_kw("size")).unwrap_or(10.0);
-                let mid = self.scene.add_mesh(make_plane(&alias, sz));
-                let oi = self.spawn_obj(&alias, mid, &args, false);
+                let mid = self.scene.add_mesh(make_plane(name, sz));
+                let oi = self.spawn_obj(name, mid, args, false);
                 Ok(PipeTarget::Objects(vec![oi]))
             }
             "studio_cyclorama" | "cyclorama" => {
@@ -779,14 +865,16 @@ impl Session {
                 pbr.specular_roughness = rough;
                 pbr.specular_weight = 0.25;
                 let mat_id = self.scene.add_material(Material::from_pbr("studio_cyc", pbr));
-                let mid = self.scene.add_mesh(make_studio_cyclorama(&alias, sz));
-                let mut obj = SceneObject::new(0, &alias, mid);
+                let mid = self.scene.add_mesh(make_studio_cyclorama(name, sz));
+                let mut obj = SceneObject::new(0, name, mid);
                 obj.material_override = Some(mat_id);
                 obj.is_hero = false;
                 let oi = self.scene.add_object(obj);
                 Ok(PipeTarget::Objects(vec![oi]))
             }
             "flag_card" | "black_flag" => {
+                // Named by its first argument, as the spec writes it, or as the others are.
+                let name = args.str_pos(0).unwrap_or(name);
                 let sz = args.vec2_kw("size").unwrap_or([0.40, 0.40]);
                 let col = args.vec3_kw("color").unwrap_or([0.001, 0.001, 0.001]);
                 let rough = args.f32_kw("rough").unwrap_or(0.99);
@@ -794,9 +882,9 @@ impl Session {
                 pbr.base_color = col;
                 pbr.specular_roughness = rough.clamp(0.05, 1.0);
                 pbr.specular_weight = 0.0;
-                let mat_id = self.scene.add_material(Material::from_pbr(&format!("{alias}_flag"), pbr));
-                let mid = self.scene.add_mesh(make_box(&alias, sz[0].max(0.01), sz[1].max(0.01), 0.002));
-                let mut obj = SceneObject::new(0, &alias, mid);
+                let mat_id = self.scene.add_material(Material::from_pbr(&format!("{name}_flag"), pbr));
+                let mid = self.scene.add_mesh(make_box(name, sz[0].max(0.01), sz[1].max(0.01), 0.002));
+                let mut obj = SceneObject::new(0, name, mid);
                 obj.material_override = Some(mat_id);
                 obj.is_hero = false;
                 obj.visible_camera = args.bool_kw("camera_visible").unwrap_or(false);
@@ -809,6 +897,9 @@ impl Session {
             }
             "env" => {
                 let preset_name = args.str_pos(0).or_else(|| args.str_kw("preset")).unwrap_or("studio_soft");
+                // The sun's place is read for every preset, as the spec lists it with `env`, and used by the sky's.
+                let sun_el = args.f32_kw("sun_el");
+                let sun_az = args.f32_kw("sun_az");
                 let preset = match preset_name.to_ascii_lowercase().as_str() {
                     "studio_soft" => EnvPreset::StudioSoft,
                     "studio_3point" => EnvPreset::Studio3Point,
@@ -817,8 +908,8 @@ impl Session {
                     "clear_day_sky" => EnvPreset::ClearDaySky,
                     "golden_hour_sky" => EnvPreset::GoldenHourSky,
                     "sky" | "physical_sky" => EnvPreset::PhysicalSky {
-                        sun_elevation_deg: args.f32_kw("sun_el").unwrap_or(35.0),
-                        sun_azimuth_deg: args.f32_kw("sun_az").unwrap_or(40.0),
+                        sun_elevation_deg: sun_el.unwrap_or(35.0),
+                        sun_azimuth_deg: sun_az.unwrap_or(40.0),
                         air_density: args.f32_kw("air").unwrap_or(1.0),
                         dust_density: args.f32_kw("dust").unwrap_or(1.0),
                         ozone_density: args.f32_kw("ozone").unwrap_or(1.0),
@@ -843,7 +934,9 @@ impl Session {
                         #[cfg(target_arch = "wasm32")]
                         { EnvPreset::StudioSoft }
                     }
-                    _ => EnvPreset::StudioSoft,
+                    _ => return Err(format!(
+                        "line {line}: env(...): '{preset_name}' is no preset the engine has (studio_soft, studio_3point, product_dark_rim, arch_overcast, clear_day_sky, golden_hour_sky, sky, solid), nor an image"
+                    )),
                 };
                 self.scene.env.preset = preset;
                 if let Some(ev) = args.f32_kw("ev") { self.scene.env.exposure_ev = ev; }
@@ -907,8 +1000,11 @@ impl Session {
                 if let Some(vc) = args.bool_kw("camera_visible") {
                     light.visible_camera = vc;
                 }
-                apply_photometric(&mut light, &args, &["power", "ev", "lumens", "cd"])?;
+                apply_photometric(&mut light, args, &["power", "ev", "lumens", "cd"])?;
                 let li = self.scene.lights.len();
+                if args.kw.contains_key("pos") {
+                    self.lights_with_pos.insert(li);
+                }
                 self.scene.lights.push(light);
                 Ok(PipeTarget::Light(li))
             }
@@ -923,7 +1019,7 @@ impl Session {
                 let power = args.f32_kw("power").unwrap_or(4.5);
                 let angle = args.f32_kw("angle").unwrap_or(0.53);
                 let mut light = Light::sun(lname, dir_to_sun, col, power, angle);
-                apply_photometric(&mut light, &args, &["power", "lux"])?;
+                apply_photometric(&mut light, args, &["power", "lux"])?;
                 let li = self.scene.lights.len();
                 self.scene.lights.push(light);
                 Ok(PipeTarget::Light(li))
@@ -937,16 +1033,20 @@ impl Session {
                 let power = args.f32_kw("power").unwrap_or(150.0);
                 let radius = args.f32_kw("radius").unwrap_or(0.05);
                 let mut light = Light::point(lname, pos, col, power, radius);
-                apply_photometric(&mut light, &args, &["power", "lumens", "cd"])?;
+                apply_photometric(&mut light, args, &["power", "lumens", "cd"])?;
                 let li = self.scene.lights.len();
+                if args.kw.contains_key("pos") {
+                    self.lights_with_pos.insert(li);
+                }
                 self.scene.lights.push(light);
                 Ok(PipeTarget::Light(li))
             }
             "incident" | "meter" => {
+                // `incident("label", pos=...)` at a point, `incident("label", thing)` or `incident(thing)` at a thing's centre.
                 let label = args.str_pos(0).or_else(|| args.str_kw("name")).unwrap_or("meter").to_string();
                 let pos = if let Some(p) = args.vec3_kw("pos") {
                     Vec3::from_array(p)
-                } else if let Some(ident) = args.ident_pos(0).or_else(|| args.kw.get("at").and_then(|a| match a { ArgVal::Ident(s) => Some(s.as_str()), _ => None })) {
+                } else if let Some(ident) = args.ident_pos(1).or_else(|| args.ident_pos(0)).or_else(|| args.arg("at").and_then(|a| match a { ArgVal::Ident(s) => Some(s.as_str()), _ => None })) {
                     let b = self.resolve_bounds(Some(ident));
                     if !b.is_valid() { return Err(format!("incident: unknown object '{ident}'")); }
                     b.center()
@@ -956,7 +1056,7 @@ impl Session {
                 let normal = if let Some(n) = args.vec3_kw("normal") {
                     Vec3::from_array(n)
                 } else {
-                    match args.kw.get("facing") {
+                    match args.arg("facing") {
                         Some(ArgVal::Tuple(t)) if t.len() == 3 => Vec3::new(t[0], t[1], t[2]) - pos,
                         Some(ArgVal::Str(name)) | Some(ArgVal::Ident(name)) => {
                             if name == "camera" {
@@ -973,7 +1073,7 @@ impl Session {
                 };
                 if normal.len_sq() < 1e-12 { return Err("incident: receptor normal has zero length".into()); }
                 let mut opts = jolteon_cpu::photometry::MeterOptions::default();
-                if let Some(b) = args.kw.get("bounce") {
+                if let Some(b) = args.arg("bounce") {
                     opts.bounce_rays = match b {
                         ArgVal::Bool(true) => 4096,
                         ArgVal::Bool(false) => 0,
@@ -988,14 +1088,15 @@ impl Session {
             }
             "clear_lights" => {
                 self.scene.lights.clear();
+                self.lights_with_pos.clear();
                 Ok(PipeTarget::None)
             }
             "decal" => {
-                self.apply_decal_call(&args, None)?;
+                self.apply_decal_call(args, None)?;
                 Ok(PipeTarget::None)
             }
             "focus" => {
-                if matches!(args.pos.first(), Some(ArgVal::Bool(false))) || args.ident_pos(0) == Some("off") {
+                if matches!(args.first(), Some(ArgVal::Bool(false))) || args.ident_pos(0) == Some("off") {
                     self.scene.focus = None;
                     return Ok(PipeTarget::None);
                 }
@@ -1005,7 +1106,7 @@ impl Session {
                         .unwrap_or_default()
                 };
                 let mut spec = jolteon_ir::FocusSpec { parts: list("parts"), tags: list("tags"), ..Default::default() };
-                spec.lineages = match args.kw.get("lineage") {
+                spec.lineages = match args.arg("lineage") {
                     Some(ArgVal::Tuple(v)) => v.iter().map(|&x| x.max(0.0) as u64).collect(),
                     Some(ArgVal::Num(x)) => vec![x.max(0.0) as u64],
                     _ => Vec::new(),
@@ -1034,15 +1135,35 @@ impl Session {
                 if let Some(sh) = args.vec2_kw("shift") { self.scene.camera.shift_x = sh[0]; self.scene.camera.shift_y = sh[1]; }
                 if let Some(p) = args.vec3_kw("pos") { self.scene.camera.pos = Vec3::from_array(p); }
                 if let Some(t) = args.vec3_kw("target") { self.scene.camera.target = Vec3::from_array(t); }
-                if let Some(fd) = args.f32_kw("focus") { self.scene.camera.focus_distance = fd; }
+                // `focus=` is a distance in metres or the name of a thing to focus on; a thing is focused on
+                // once the script has set the camera where it stands, as `frame(...)` moves it after.
+                match args.arg("focus") {
+                    Some(ArgVal::Num(fd)) => {
+                        self.scene.camera.focus_distance = *fd;
+                        self.focus_on = None;
+                    }
+                    Some(ArgVal::Ident(thing) | ArgVal::Str(thing)) => {
+                        self.focus_on = Some(thing.clone());
+                    }
+                    Some(_) => return Err(format!("line {line}: camera(...): '{}' is neither a distance nor a thing's name", args.raw_kw("focus").unwrap_or("focus=?"))),
+                    None => {}
+                }
                 Ok(PipeTarget::Camera)
             }
             "render" => {
+                // `render(cam, ...)` renders with the camera bound to `cam`, wherever a later `camera(...)` stood.
+                if let Some(v) = args.ident_pos(0) {
+                    let Some(cam) = self.cameras.get(v).copied() else {
+                        return Err(format!("line {line}: render(...): '{v}' is not a camera the script made with camera(...)"));
+                    };
+                    self.scene.camera = cam;
+                }
                 if let Some(eng) = args.str_kw("engine").or_else(|| args.str_kw("mode")) {
                     self.config.engine = match eng.to_ascii_lowercase().as_str() {
                         "pt" | "path" | "cycles" => RenderEngineKind::Path,
                         "realtime" | "rt" | "live" => RenderEngineKind::Realtime,
-                        _ => RenderEngineKind::Fast,
+                        "fast" => RenderEngineKind::Fast,
+                        other => return Err(format!("line {line}: render(...): engine='{other}' is none of pt, realtime and fast")),
                     };
                 }
                 if let Some(res) = args.vec2_kw("res") {
@@ -1064,13 +1185,14 @@ impl Session {
                     self.config.rt_sharpen = sh.clamp(0.0, 1.0);
                 }
                 if let Some(b) = args.f32_kw("bounces") { self.config.max_bounces = (b as u32).clamp(1, 16); }
-                if let Some(t) = args.str_kw("tone").and_then(ToneMapper::from_str_opt) { self.config.tonemap = t; }
+                if let Some(t) = args.str_kw("tone") {
+                    self.config.tonemap = ToneMapper::from_str_opt(t)
+                        .ok_or_else(|| format!("line {line}: render(...): tone='{t}' is not a tone mapper the engine has"))?;
+                }
                 if let Some(d) = args.str_kw("denoise") {
-                    self.config.denoise = match d.to_ascii_lowercase().as_str() {
-                        "off" | "none" => DenoiseMode::Off,
-                        "fast" | "3x3" => DenoiseMode::Fast3x3,
-                        _ => DenoiseMode::Atrous5x5,
-                    };
+                    // The engine's own names for its denoisers, as `main` reads them.
+                    self.config.denoise = DenoiseMode::from_str_opt(d)
+                        .ok_or_else(|| format!("line {line}: render(...): denoise='{d}' is none of the engine's denoisers ({})", denoise_names()))?;
                 }
                 if let Some(ev) = args.f32_kw("ev") { self.config.exposure_ev = ev; }
                 if let Some(ae) = args.bool_kw("auto_ev") { self.config.auto_exposure = ae; }
@@ -1111,12 +1233,23 @@ impl Session {
         self.scene.add_object(obj)
     }
 
-    fn eval_pipe(&mut self, stage: &str, target: &mut PipeTarget) -> Result<(), String> {
+    fn eval_pipe(&mut self, line: usize, stage: &str, target: &mut PipeTarget) -> Result<(), String> {
         let (fname, args) = parse_call(stage)?;
+        let out = self.eval_stage(line, fname, &args, target);
+        if out.is_ok() {
+            if let Some(unread) = args.unread(fname) {
+                return Err(format!("line {line}: {unread}"));
+            }
+        }
+        out
+    }
+
+    /// One stage of a pipe, read through `args`; see `CallArgs` for what is refused after.
+    fn eval_stage(&mut self, line: usize, fname: &str, args: &CallArgs, target: &mut PipeTarget) -> Result<(), String> {
         match (fname, target) {
             ("mat", PipeTarget::Objects(ids)) => {
                 let mname = args.str_pos(0).or_else(|| args.str_kw("name")).unwrap_or("custom");
-                let mut mat = if let Some(arg) = args.kw.get("from") {
+                let mut mat = if let Some(arg) = args.arg("from") {
                     let ArgVal::Str(name) = arg else { return Err("mat(from=...) requires a quoted material name".into()); };
                     let mut matches = self.scene.materials.iter().filter(|m| m.name == *name);
                     let source = matches.next().ok_or_else(|| format!("unknown material '{name}'"))?;
@@ -1139,17 +1272,18 @@ impl Session {
                 if let Some(co) = args.f32_kw("coat") { mat.pbr.coat_weight = co; }
                 if let Some(cr) = args.f32_kw("coat_rough") { mat.pbr.coat_roughness = cr; }
                 if let Some(fz) = args.f32_kw("fuzz").or_else(|| args.f32_kw("sheen")) { mat.pbr.fuzz_weight = fz; }
+                if let Some(fc) = args.vec3_kw("fuzz_color") { mat.pbr.fuzz_color = fc; }
                 if let Some(ir) = args.f32_kw("irid") { mat.pbr.thin_film_weight = ir; }
                 if let Some(em) = args.f32_kw("emission") { mat.pbr.emission_luminance = em; }
                 if let Some(ec) = args.vec3_kw("emission_color") { mat.pbr.emission_color = ec; }
-                if let Some(arg) = args.kw.get("dispersion") {
+                if let Some(arg) = args.arg("dispersion") {
                     match arg {
                         ArgVal::Num(d) if d.is_finite() && *d >= 0.0 => mat.pbr.transmission_dispersion = *d,
                         _ => return Err("dispersion must be a finite nonnegative number".into()),
                     }
                 }
-                if let Some(arg) = args.kw.get("shader_file") {
-                    if args.kw.contains_key("shader") { return Err("choose either shader or shader_file".into()); }
+                if let Some(arg) = args.arg("shader_file") {
+                    if args.has("shader") { return Err("choose either shader or shader_file".into()); }
                     let ArgVal::Str(path) = arg else { return Err("shader_file requires a quoted path".into()); };
                     #[cfg(not(target_arch = "wasm32"))]
                     {
@@ -1160,7 +1294,7 @@ impl Session {
                     #[cfg(target_arch = "wasm32")]
                     return Err(format!("shader_file '{path}' requires a native filesystem; use inline shader source in WASM"));
                 }
-                if let Some(arg) = args.kw.get("shader") {
+                if let Some(arg) = args.arg("shader") {
                     let ArgVal::Str(source) = arg else { return Err("shader requires a quoted surface program".into()); };
                     mat.svm = shader::compile(source)?;
                 }
@@ -1399,10 +1533,14 @@ impl Session {
                 // Compute combined world AABB of target objects
                 let mut b = jolteon_ir::Aabb::EMPTY;
                 for &oi in ids.iter() { b.grow_aabb(self.scene.object_bounds(oi)); }
+                // The positionals are x, y and z, `place(0, 0, 0.55)`; one alone is the height, `place(0.55)`,
+                // as `ground(z=0.55)` has it.
+                let many = args.given_pos() >= 2;
+                let (px, py, pz) = if many { (args.f32_pos(0), args.f32_pos(1), args.f32_pos(2)) } else { (None, None, args.f32_pos(0)) };
                 let mut delta = Vec3::ZERO;
-                if let Some(x) = args.f32_kw("x") { delta.x = x - b.center().x; }
-                if let Some(y) = args.f32_kw("y") { delta.y = y - b.center().y; }
-                if let Some(z) = args.f32_kw("z").or_else(|| args.f32_pos(0)) { delta.z = z - b.min.z; }
+                if let Some(x) = args.f32_kw("x").or(px) { delta.x = x - b.center().x; }
+                if let Some(y) = args.f32_kw("y").or(py) { delta.y = y - b.center().y; }
+                if let Some(z) = args.f32_kw("z").or(pz) { delta.z = z - b.min.z; }
                 let tm = Mat4::from_translation(delta);
                 for &oi in ids.iter() {
                     if let Some(o) = self.scene.objects.get_mut(oi) {
@@ -1476,8 +1614,7 @@ impl Session {
                 Ok(())
             }
             ("aim", PipeTarget::Objects(ids)) => {
-                let target_b = self.resolve_bounds(args.ident_pos(0));
-                let base_c = if target_b.is_valid() { target_b.center() } else { Vec3::ZERO };
+                let (base_c, target_b, _) = self.aim_target(args);
                 let center = base_c + Vec3::from_array(args.vec3_kw("offset").unwrap_or([0.0; 3]));
                 let az = args.f32_kw("az").unwrap_or(38.0) * (PI / 180.0);
                 let el = args.f32_kw("el").unwrap_or(42.0) * (PI / 180.0);
@@ -1505,22 +1642,37 @@ impl Session {
             }
             ("decal", PipeTarget::Objects(ids)) => {
                 let hint_obj = ids.first().copied();
-                self.apply_decal_call(&args, hint_obj)?;
+                self.apply_decal_call(args, hint_obj)?;
                 Ok(())
             }
             ("aim", PipeTarget::Light(li)) => {
-                let target_b = self.resolve_bounds(args.ident_pos(0));
-                let base_c = if target_b.is_valid() { target_b.center() } else { Vec3::ZERO };
+                let (base_c, target_b, aimed_at) = self.aim_target(args);
                 let center = base_c + Vec3::from_array(args.vec3_kw("offset").unwrap_or([0.0; 3]));
-                let az = args.f32_kw("az").unwrap_or(38.0) * (PI / 180.0);
-                let el = args.f32_kw("el").unwrap_or(42.0) * (PI / 180.0);
+                let az = args.f32_kw("az").unwrap_or(38.0);
+                let el = args.f32_kw("el").unwrap_or(42.0);
                 let dist = args.f32_kw("dist").unwrap_or((target_b.extent().len() * 2.2).max(4.0));
-                let offset = Vec3::new(az.sin() * el.cos(), -az.cos() * el.cos(), el.sin()) * dist;
+                let offset = Vec3::new(az.to_radians().sin() * el.to_radians().cos(), -az.to_radians().cos() * el.to_radians().cos(), el.to_radians().sin()) * dist;
                 if let Some(light) = self.scene.lights.get_mut(*li) {
                     light.pos = center + offset;
                     light.dir = (center - light.pos).normalize();
                     if matches!(light.kind, LightKind::Sun { .. }) {
                         light.dir = (-offset).normalize();
+                    }
+                }
+                // A point is not aimed at: the light stands round the hero's centre, or the thing named, at
+                // `az`/`el` and `dist`, and its `pos=` is left. Said once a script, as the meters are.
+                if let Some(raw) = aimed_at {
+                    if !self.aim_noted {
+                        self.aim_noted = true;
+                        let thing = match args.ident_pos(0) {
+                            Some(n) => format!("{n}'s centre"),
+                            None if target_b.is_valid() => "the hero's centre".to_string(),
+                            None => "the origin".to_string(),
+                        };
+                        let pos = if self.lights_with_pos.contains(li) { ", its pos= left" } else { "" };
+                        self.meter_notes.push(format!(
+                            "line {line}: aim({raw}): a point is not aimed at; the light stands {dist:.1} m from {thing} at {az}/{el} degrees{pos}"
+                        ));
                     }
                 }
                 Ok(())
@@ -1534,6 +1686,7 @@ impl Session {
                 self.scene.camera.frame_aabb(target_b, fill, az, el, aspect);
                 if let Some(focus_target) = args.str_kw("focus_on") {
                     self.focus_camera_on(focus_target, args.f32_kw("focus_offset").unwrap_or(0.0))?;
+                    self.focus_on = None;
                 }
                 Ok(())
             }
@@ -1544,10 +1697,32 @@ impl Session {
                     .ok_or_else(|| "focus_on() requires a target object or variable name".to_string())?;
                 let offset = args.f32_kw("offset").unwrap_or(0.0);
                 self.focus_camera_on(target_name, offset)?;
+                self.focus_on = None;
                 Ok(())
             }
             _ => Err(format!("pipe stage '{fname}' not applicable to target")),
         }
+    }
+
+    /// Where `aim` points: at the centre of the thing named, `aim(name, ...)`, or else at the hero's centre,
+    /// as the bounds are the hero's when nothing is named. A point, `aim((x, y, z), ...)` or
+    /// `target=(x, y, z)`, is read and stands as nothing, as it did before: the studio's scores aim their
+    /// fill with `target=` and the engine's own example with a point, and aiming at it would move the
+    /// lights of frames already filmed.
+    fn aim_target(&self, args: &CallArgs) -> (Vec3, jolteon_ir::Aabb, Option<String>) {
+        let name = args.ident_pos(0);
+        let point = args.vec3_pos(0);
+        let target = args.arg("target");
+        let target_b = self.resolve_bounds(name);
+        let base_c = if target_b.is_valid() { target_b.center() } else { Vec3::ZERO };
+        let written = if point.is_some() {
+            args.raw_pos(0).map(String::from)
+        } else if target.is_some() {
+            args.raw_kw("target").map(String::from)
+        } else {
+            None
+        };
+        (base_c, target_b, written)
     }
 
     fn focus_camera_on(&mut self, name: &str, offset_m: f32) -> Result<(), String> {
@@ -1805,6 +1980,16 @@ enum PipeTarget {
     Camera,
 }
 
+/// The sources that take their name before their size, as `sphere("hero", r=0.55)`.
+fn names_first(fname: &str) -> bool {
+    matches!(fname, "box" | "sphere" | "cyl" | "cylinder" | "torus" | "plane" | "studio_cyclorama" | "cyclorama")
+}
+
+/// The engine's denoisers by name, as `DenoiseMode::from_str_opt` reads them, for a message.
+fn denoise_names() -> String {
+    ["off", "none", "fast", "3x3", "atrous", "5x5"].join(", ")
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Lightweight Zero-Dep DSL Parser Helpers
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1832,17 +2017,19 @@ fn parse_wear_substrate(s: &str) -> Result<WearSubstrate, String> {
     }
 }
 
-fn merge_multiline_statements(code: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for raw_line in code.lines() {
+/// The statements of a script, each with the line it starts on, from 1: a line that starts with `|` or
+/// `+` continues the one before it, and `#` ends a line's text.
+fn merge_multiline_statements(code: &str) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    for (n, raw_line) in code.lines().enumerate() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
         if line.is_empty() { continue; }
         if (line.starts_with('|') || line.starts_with('+')) && !out.is_empty() {
             let last = out.last_mut().unwrap();
-            last.push(' ');
-            last.push_str(line);
+            last.1.push(' ');
+            last.1.push_str(line);
         } else {
-            out.push(line.to_string());
+            out.push((n + 1, line.to_string()));
         }
     }
     out
@@ -1899,39 +2086,157 @@ enum ArgVal {
     Tuple(Vec<f32>),
 }
 
+/// What a call made of one of its arguments.
+#[derive(Clone, Copy, Debug, Default)]
+struct ArgRead {
+    read: bool,
+    /// The first kind the call asked for and the argument is not.
+    miss: Option<&'static str>,
+}
+
+/// The arguments of one call, and what the call has read of them. A call reads through the accessors,
+/// and `unread` names afterwards what was given and not read: an argument the call does not know, or one
+/// it read as another kind than it holds. Before, both were dropped without a word and the default
+/// stood: `render(eng="pt")` rendered in `fast` and `render(spp=abc)` at 16 samples, each with exit 0.
+#[derive(Debug)]
 struct CallArgs {
     pos: Vec<ArgVal>,
     kw: BTreeMap<String, ArgVal>,
+    /// Each argument as written, for the message.
+    raw_pos: Vec<String>,
+    raw_kw: BTreeMap<String, String>,
+    /// What was read, by key and by position.
+    read: std::cell::RefCell<(BTreeMap<String, ArgRead>, Vec<Option<ArgRead>>)>,
+    /// Set where the first argument is the call's name: the positionals are then read one further on.
+    named: std::cell::Cell<bool>,
 }
 
 impl CallArgs {
+    /// The name the call's first argument gives it, where that is a string or a name: after it the
+    /// positionals are read one further on, and the message of one not read still counts it the first.
+    fn take_name(&self) -> Option<&str> {
+        let given = match self.pos.first() {
+            Some(ArgVal::Str(s) | ArgVal::Ident(s)) => Some(s),
+            _ => None,
+        };
+        if given.is_some() {
+            self.note_pos(0, "a name", |a| matches!(a, ArgVal::Str(_) | ArgVal::Ident(_)));
+            self.named.set(true);
+        }
+        given.map(String::as_str)
+    }
+    /// How many positionals were given.
+    fn given_pos(&self) -> usize {
+        self.pos.len()
+    }
+    /// An argument as written, for a message.
+    fn raw_pos(&self, i: usize) -> Option<&str> {
+        self.raw_pos.get(i).map(String::as_str)
+    }
+    fn raw_kw(&self, k: &str) -> Option<&str> {
+        self.raw_kw.get(k).map(String::as_str)
+    }
+    fn note_kw(&self, k: &str, kind: &'static str, fits: impl FnOnce(&ArgVal) -> bool) -> Option<&ArgVal> {
+        let given = self.kw.get(k);
+        if let Some(v) = given {
+            let mut read = self.read.borrow_mut();
+            let entry = read.0.entry(k.to_string()).or_default();
+            if fits(v) {
+                entry.read = true;
+            } else if entry.miss.is_none() {
+                entry.miss = Some(kind);
+            }
+        }
+        given
+    }
+    fn note_pos(&self, i: usize, kind: &'static str, fits: impl FnOnce(&ArgVal) -> bool) -> Option<&ArgVal> {
+        let i = i + usize::from(self.named.get());
+        let given = self.pos.get(i);
+        if let Some(v) = given {
+            let mut read = self.read.borrow_mut();
+            if read.1.len() <= i {
+                read.1.resize(i + 1, None);
+            }
+            let entry = read.1[i].get_or_insert_with(ArgRead::default);
+            if fits(v) {
+                entry.read = true;
+            } else if entry.miss.is_none() {
+                entry.miss = Some(kind);
+            }
+        }
+        given
+    }
     fn str_pos(&self, i: usize) -> Option<&str> {
-        match self.pos.get(i)? { ArgVal::Str(s) => Some(s), _ => None }
+        match self.note_pos(i, "a string", |a| matches!(a, ArgVal::Str(_)))? { ArgVal::Str(s) => Some(s), _ => None }
     }
     fn ident_pos(&self, i: usize) -> Option<&str> {
-        match self.pos.get(i)? { ArgVal::Ident(s) | ArgVal::Str(s) => Some(s), _ => None }
+        match self.note_pos(i, "a name", |a| matches!(a, ArgVal::Ident(_) | ArgVal::Str(_)))? { ArgVal::Ident(s) | ArgVal::Str(s) => Some(s), _ => None }
     }
     fn f32_pos(&self, i: usize) -> Option<f32> {
-        match self.pos.get(i)? { ArgVal::Num(n) => Some(*n), _ => None }
+        match self.note_pos(i, "a number", |a| matches!(a, ArgVal::Num(_)))? { ArgVal::Num(n) => Some(*n), _ => None }
     }
     fn bool_pos(&self, i: usize) -> Option<bool> {
-        match self.pos.get(i)? { ArgVal::Bool(b) => Some(*b), _ => None }
+        match self.note_pos(i, "true or false", |a| matches!(a, ArgVal::Bool(_)))? { ArgVal::Bool(b) => Some(*b), _ => None }
+    }
+    fn vec3_pos(&self, i: usize) -> Option<[f32; 3]> {
+        match self.note_pos(i, "a triple of numbers", |a| matches!(a, ArgVal::Tuple(v) if v.len() >= 3))? { ArgVal::Tuple(v) if v.len() >= 3 => Some([v[0], v[1], v[2]]), _ => None }
     }
     fn str_kw(&self, k: &str) -> Option<&str> {
-        match self.kw.get(k)? { ArgVal::Str(s) | ArgVal::Ident(s) => Some(s), _ => None }
+        match self.note_kw(k, "a name", |a| matches!(a, ArgVal::Str(_) | ArgVal::Ident(_)))? { ArgVal::Str(s) | ArgVal::Ident(s) => Some(s), _ => None }
     }
     fn f32_kw(&self, k: &str) -> Option<f32> {
-        match self.kw.get(k)? { ArgVal::Num(n) => Some(*n), _ => None }
+        match self.note_kw(k, "a number", |a| matches!(a, ArgVal::Num(_)))? { ArgVal::Num(n) => Some(*n), _ => None }
     }
     fn bool_kw(&self, k: &str) -> Option<bool> {
-        match self.kw.get(k)? { ArgVal::Bool(b) => Some(*b), _ => None }
+        match self.note_kw(k, "true or false", |a| matches!(a, ArgVal::Bool(_)))? { ArgVal::Bool(b) => Some(*b), _ => None }
     }
     fn vec2_kw(&self, k: &str) -> Option<[f32; 2]> {
-        match self.kw.get(k)? { ArgVal::Tuple(v) if v.len() >= 2 => Some([v[0], v[1]]), _ => None }
+        match self.note_kw(k, "a pair of numbers", |a| matches!(a, ArgVal::Tuple(v) if v.len() >= 2))? { ArgVal::Tuple(v) if v.len() >= 2 => Some([v[0], v[1]]), _ => None }
     }
     fn vec3_kw(&self, k: &str) -> Option<[f32; 3]> {
-        match self.kw.get(k)? { ArgVal::Tuple(v) if v.len() >= 3 => Some([v[0], v[1], v[2]]), _ => None }
+        match self.note_kw(k, "a triple of numbers", |a| matches!(a, ArgVal::Tuple(v) if v.len() >= 3))? { ArgVal::Tuple(v) if v.len() >= 3 => Some([v[0], v[1], v[2]]), _ => None }
     }
+    /// An argument of any kind, for a call that reads it itself.
+    fn arg(&self, k: &str) -> Option<&ArgVal> {
+        self.note_kw(k, "", |_| true)
+    }
+    fn first(&self) -> Option<&ArgVal> {
+        self.note_pos(0, "", |_| true)
+    }
+    /// Whether the argument is given at all.
+    fn has(&self, k: &str) -> bool {
+        self.arg(k).is_some()
+    }
+    /// What was given and not read, for the call `name`: nothing where all was read.
+    fn unread(&self, name: &str) -> Option<String> {
+        let read = self.read.borrow();
+        for (k, raw) in &self.raw_kw {
+            let r = read.0.get(k).copied().unwrap_or_default();
+            if r.read { continue; }
+            return Some(match r.miss {
+                Some(kind) => format!("{name}(...): '{raw}' is not {kind}"),
+                None => format!("{name}(...): does not read '{raw}'"),
+            });
+        }
+        for (i, raw) in self.raw_pos.iter().enumerate() {
+            let r = read.1.get(i).copied().unwrap_or_default().unwrap_or_default();
+            if r.read { continue; }
+            return Some(match r.miss {
+                Some(kind) => format!("{name}(...): '{raw}' is not {kind}"),
+                None => format!("{name}(...): does not read a {} argument, '{raw}'", ordinal(i + 1)),
+            });
+        }
+        None
+    }
+}
+
+/// 1st, 2nd, 3rd, 4th.
+fn ordinal(n: usize) -> String {
+    let suffix = match n % 100 {
+        11..=13 => "th",
+        _ => match n % 10 { 1 => "st", 2 => "nd", 3 => "rd", _ => "th" },
+    };
+    format!("{n}{suffix}")
 }
 
 fn parse_call(s: &str) -> Result<(&str, CallArgs), String> {
@@ -1942,18 +2247,22 @@ fn parse_call(s: &str) -> Result<(&str, CallArgs), String> {
     let inner = s[lp + 1..s.len() - 1].trim();
     let mut pos = Vec::new();
     let mut kw = BTreeMap::new();
+    let mut raw_pos = Vec::new();
+    let mut raw_kw = BTreeMap::new();
     if !inner.is_empty() {
         for raw_arg in split_top_level(inner, ',') {
             let a = raw_arg.trim();
             if a.is_empty() { continue; }
             if let Some((k, v)) = split_assignment(a) {
                 kw.insert(k.trim().to_string(), parse_val(v.trim())?);
+                raw_kw.insert(k.trim().to_string(), a.to_string());
             } else {
                 pos.push(parse_val(a)?);
+                raw_pos.push(a.to_string());
             }
         }
     }
-    Ok((fname, CallArgs { pos, kw }))
+    Ok((fname, CallArgs { pos, kw, raw_pos, raw_kw, read: std::cell::RefCell::new((BTreeMap::new(), Vec::new())), named: std::cell::Cell::new(false) }))
 }
 
 fn parse_val(s: &str) -> Result<ArgVal, String> {
@@ -1983,7 +2292,7 @@ fn parse_val(s: &str) -> Result<ArgVal, String> {
 /// intensity units. `allowed` lists the intensity keywords this light accepts, in that order.
 fn apply_photometric(light: &mut Light, args: &CallArgs, allowed: &[&str]) -> Result<(), String> {
     const UNITS: [&str; 5] = ["power", "ev", "lumens", "cd", "lux"];
-    let given: Vec<&str> = UNITS.iter().copied().filter(|k| args.kw.contains_key(*k)).collect();
+    let given: Vec<&str> = UNITS.iter().copied().filter(|k| args.has(k)).collect();
     if let Some(bad) = given.iter().find(|k| !allowed.contains(k)) {
         return Err(format!("'{}' does not accept {bad}= (use one of {})", light.name,
             allowed.iter().map(|k| format!("{k}=")).collect::<Vec<_>>().join(", ")));
@@ -1993,7 +2302,7 @@ fn apply_photometric(light: &mut Light, args: &CallArgs, allowed: &[&str]) -> Re
             light.name, given.iter().map(|k| format!("{k}=")).collect::<Vec<_>>().join(" and ")));
     }
     let value = |k: &str| -> Result<Option<f32>, String> {
-        match args.kw.get(k) {
+        match args.arg(k) {
             None => Ok(None),
             Some(ArgVal::Num(v)) if v.is_finite() && *v >= 0.0 => Ok(Some(*v)),
             Some(_) => Err(format!("{k}= must be a finite nonnegative number")),
