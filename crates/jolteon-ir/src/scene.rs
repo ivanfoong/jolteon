@@ -1339,6 +1339,18 @@ pub enum DenoiseMode {
     Atrous5x5,
 }
 
+impl DenoiseMode {
+    /// Parse a CLI/DSL denoiser name.
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(Self::Off),
+            "fast" | "3x3" => Some(Self::Fast3x3),
+            "atrous" | "5x5" => Some(Self::Atrous5x5),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct RenderConfig {
     pub width: u32,

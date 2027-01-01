@@ -553,3 +553,228 @@ fn png_routes_stream_only_pt_frames_that_bands_can_render() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// An argument a call does not read, or reads as another kind than it holds, fails the script with its line
+/// and the argument named, and nothing renders. Before, it was dropped without a word and the default stood
+/// (#3): `eng="pt"` rendered in `fast`, `spp=abc` at 16 samples and `seed=abc` at another seed, each with
+/// exit 0. The same lines well-formed render.
+#[test]
+fn test_an_argument_a_call_does_not_read_fails_the_line() {
+    let mut s = Session::new();
+    let scene = r#"
+        floor = plane(10) | mat("floor", base=(0.6, 0.6, 0.6), rough=0.5)
+        ball = sphere(0.5, z0=0.5) | mat("ball", base=(0.8, 0.2, 0.1), rough=0.3)
+        env("studio_soft")
+    "#;
+    for (line, named) in [
+        (r#"render(eng="pt", res=(64, 64), spp=1, strict=false)"#, "does not read 'eng=\"pt\"'"),
+        (r#"render(engine="pt", res=(64, 64), spp=abc, strict=false)"#, "'spp=abc' is not a number"),
+        (r#"render(engine="pt", res=(64, 64), spp=1, seed=abc, strict=false)"#, "'seed=abc' is not a number"),
+        (r#"render(engine="pt", res=(64, 64), 64=spp=1=64, strict=false)"#, "does not read '64=spp=1=64'"),
+        (r#"render(engine="ptt", res=(64, 64), spp=1, strict=false)"#, "engine='ptt' is none of pt, realtime and fast"),
+        (r#"render(engine="pt", res=(64), spp=1, strict=false)"#, "'res=(64)' is not a pair of numbers"),
+        (r#"render(engine="pt", res=(64, 64), spp=1, tone="agxx", strict=false)"#, "tone='agxx' is not a tone mapper"),
+        (r#"render(engine="pt", res=(64, 64), spp=1, denoise="on", strict=false)"#, "denoise='on' is none of the engine's denoisers (off, none, fast, 3x3, atrous, 5x5)"),
+        (r#"env("soft_studio")"#, "is no preset the engine has"),
+        (r#"ball | place(0, 1, 0, 5)"#, "does not read a 4th argument, '5'"),
+        (r#"sphere(0.5, 0.6)"#, "does not read a 2nd argument, '0.6'"),
+        (r#"sphere("hero", "big")"#, "'\"big\"' is not a number"),
+        (r#"render(notham, engine="pt", res=(64, 64), spp=1, strict=false)"#, "'notham' is not a camera the script made"),
+        (r#"camera(focus=(1, 2, 3))"#, "'focus=(1, 2, 3)' is neither a distance nor a thing's name"),
+    ] {
+        let out = s.eval(&format!("{scene}{line}\n"), false);
+        assert!(!out.ok && !out.rendered, "{line} went through:\n{}", out.summary);
+        assert!(out.summary.contains("line 5: "), "{line}: {}", out.summary);
+        assert!(out.summary.contains(named), "{line}: {}", out.summary);
+    }
+    // The same arguments well-formed render: in `pt` at one sample, whatever the strict audit says of the scene.
+    let out = s.eval(&format!("{scene}render(engine=\"pt\", res=(64, 64), spp=1, seed=42, strict=false)\n"), false);
+    assert!(out.rendered, "{}", out.summary);
+    assert!(out.summary.contains(":pt 1spp"), "{}", out.summary);
+}
+
+/// The lines the studio's frame scripts are written with pass: a set made not the hero, point lights with
+/// their keys, a sphere placed and given a material with its emission, a fill aimed with `target=`, a sky
+/// with its exposure, a sun, the render line and the camera as the score writes them.
+#[test]
+fn test_the_studio_frame_lines_pass() {
+    let mut s = Session::new();
+    let out = s.eval(
+        r#"
+        set = studio_cyclorama(size=20, color=(0.14, 0.15, 0.17), rough=0.85)
+        set | hero(false)
+        lamp = point_light("lamp", pos=(1.55, 3.8, 1.75), power=150, temp=2200, radius=0.14)
+        lamp_far = point_light("lamp_far", pos=(3.4, 12.0, 1.75), power=70, temp=2200, radius=0.14)
+        glass_a = sphere(0.13) | place(x=1.55, y=3.8, z=1.75) | mat("lamp_glass_a", base=(1.0, 0.85, 0.6), emission=8, emission_color=(1.0, 0.74, 0.45), rough=0.3) | hero(false)
+        fill = area_light("fill", size=(4, 2), ev=0.5, feather=0.7, spread=80, temp=8000, pos=(0, -3.0, 2.5)) | aim(target=(0.3, 2.8, 0.6))
+        sun = sun_light("sun", az=300, el=14, lux=14000, temp=3300, angle=1.2)
+        env("studio_soft", ev=-6.0, rot=120, bg_ev=2.2)
+        woman = sphere(0.3, z0=0.3)
+        woman | hero(true)
+        render(engine="pt", res=(64, 64), spp=1, tone="agx", denoise="off", seed=42, strict=false)
+        camera(lens=28, fstop=2.8, focus=3.0, pos=(0.0, 0.15, 0.6), target=(0.3, 30.0, 3.0))
+        "#,
+        false,
+    );
+    assert!(out.rendered, "{}", out.summary);
+}
+
+/// The lines of `spec_text()` pass as it writes them, so that a script written from the spec is not
+/// refused: every key it lists for a call is read by it, save the maps and the decal's anchor, which need
+/// a file. `aim(target=(x, y, z))` is read and stands as nothing, as before.
+#[test]
+fn test_the_spec_lines_pass() {
+    let mut s = Session::new();
+    let out = s.eval(
+        r#"
+        b = box(1, 2, 3, z0=0) | mat("source", base=(0.5, 0.5, 0.5))
+        s = sphere(0.5, z0=0.5)
+        c = cyl(0.5, 1, z0=0)
+        t = torus(1, 0.3, z0=0)
+        p = plane(2)
+        stage = studio_cyclorama(size=20, color=(0.14, 0.15, 0.17), rough=0.85)
+        f = flag_card("neg", size=(0.4, 0.4))
+        t | mat("steel", from="source", base=(0.7, 0.74, 0.8), metallic=0.95, rough=0.22, aniso=0.5, ior=1.5, trans=0, dispersion=0, bevel_mm=0, finish="cast_stipple", bump_mm=0, grain_mm=0, smudge=0, edge_wear=0, wear_mm=0, wear_bias=(0, 0, 1), substrate="auto", cavity=0, joint_grime=0, joint_mm=0, dust=0, dust_color=(1, 1, 1), scratches=0, scratch_mm=0, collimated=(0, 1, 0), eyebox_deg=0, speckle=0, speckle_mm=0, coat=0, coat_rough=0, fuzz=0, irid=0, emission=0)
+        t | mat("m", shader="base=base*0.5; rough=0.3")
+        t | place(x=0, y=0, z=0) | ground(z=0) | move(0, 1, 0) | rot(0, 0, 90) | scale(2) | shadow_catcher(false) | hero(false) | camera_visible(true)
+        env("sky", ev=0, rot=0, bg_blur=0, bg_ev=0, sun_el=42, sun_az=35)
+        env("studio_soft", ev=0, rot=0, bg_blur=0, bg_ev=0, sun_el=42, sun_az=35)
+        env("solid", color=(0.1, 0.1, 0.1))
+        key = area_light("key", size=(2.5, 1.5), ev=4.2, feather=0.6, spread=75, temp=5600, pos=(0, 0, 3)) | aim(t, az=38, el=42, dist=5)
+        power = area_light("power", size=(2.5, 1.5), power=100)
+        lumens = area_light("lumens", size=(2.5, 1.5), lumens=800)
+        candela = area_light("cd", size=(2.5, 1.5), cd=100)
+        sun = sun_light("sun", az=35, el=42, power=5.0, temp=5800, angle=0.53)
+        sun_lux = sun_light("sun_lux", az=35, el=42, lux=1000)
+        fill = point_light("fill", pos=(0, 0, 2), power=100, temp=6500, radius=0.1)
+        fill_lm = point_light("fill_lm", pos=(0, 0, 2), lumens=800)
+        fill_cd = point_light("fill_cd", pos=(0, 0, 2), cd=100)
+        incident("m", pos=(0, 0, 1), normal=(0, 0, 1), strata=64)
+        incident("n", t, facing="camera", bounce=true)
+        focus(parts="a,b", tags="top,side", lineage=(3, 7), context_spp=4, dilate=1)
+        focus(off)
+        camera(fov=45, lens=50, fstop=2, focus=3, shift=(0, 0), pos=(0, -4, 1), target=(0, 0, 0)) | frame(t, fill=0.72, az=32, el=22)
+        camera() | focus_on(t)
+        render(engine="pt", res=(64, 64), spp=1, csm=3, fxaa=true, rt_scale=1.0, sharpen=0.35, tone="agx", denoise="off", ev=0, auto_ev=false, bloom=0.0, lens_dirt=0, dispersion=0, ssr=true, ssilvb=true, transparent=false, dark_field=false, crop=false, include_hulls=false, lod=0, seed=42, adaptive=0.02, strict=false)
+        "#,
+        false,
+    );
+    assert!(out.rendered, "{}", out.summary);
+}
+
+/// Five lines of the engine's own, each dropped without a word on the pin and refused at the first cut of
+/// this change, pass as their authors wrote them: `bench/verify_gate.py`'s source named before its size and
+/// its `place(0, 0, 0.55)`, `autoresearch/generate_dataset.py`'s `fuzz_color=`, and the research note's
+/// `camera(focus=hero)` and `render(cam, ...)`.
+#[test]
+fn test_the_engines_own_lines_pass_as_written() {
+    let mut s = Session::new();
+    let out = s.eval(
+        r#"
+        stage = studio_cyclorama("stage", size=18)
+        orb = sphere("hero", r=0.55) | place(0, 0, 0.55) | mat("brushed_steel")
+        rig = env("studio_soft") + area_light("key", pos=(2.5, -2.5, 3.0), target=(0,0,0.55), size=(2,1.5), power=240)
+        cam = camera(fov=40) | frame("hero", fill=0.65, az=32, el=22)
+        render(cam, engine="pt", res=(64, 64), spp=1, strict=false)
+        "#,
+        false,
+    );
+    assert!(out.rendered, "{}", out.summary);
+    assert!(s.scene.objects.iter().any(|o| o.name == "stage"), "the cyclorama is named stage");
+    let hero = s.scene.find_object("hero").expect("the orb is named hero, as the line names it");
+    assert!(s.vars.contains_key("orb"), "the orb is bound to its variable");
+    let b = s.scene.object_bounds(hero);
+    assert!((b.extent().z - 1.1).abs() < 1e-4, "r=0.55 makes a sphere 1.1 m high, got {}", b.extent().z);
+    assert!(b.center().x.abs() < 1e-5 && b.center().y.abs() < 1e-5, "place(0, 0, 0.55) centres the orb at x=0, y=0: {:?}", b.center());
+    assert!((b.min.z - 0.55).abs() < 1e-4, "and sets its bottom at z=0.55, got {}", b.min.z);
+
+    let mut s = Session::new();
+    let out = s.eval(
+        r#"
+        velvet_box = box(0.65, 0.65, 0.65, z0=0.0)
+          | move(-0.15, -0.95, 0.0)
+          | rot(0, 0, 25)
+          | mat("velvet", base=(0.14, 0.24, 0.56), rough=0.82, fuzz=0.75, fuzz_color=(0.65, 0.75, 1.0))
+        env("studio_3point", ev=0.0, rot=25)
+        render(engine="pt", res=(64, 64), spp=1, strict=false)
+        "#,
+        false,
+    );
+    assert!(out.rendered, "{}", out.summary);
+    let mat = &s.scene.materials[s.scene.objects[0].material_override.expect("the box's material") as usize];
+    assert_eq!(mat.pbr.fuzz_weight, 0.75);
+    assert_eq!(mat.pbr.fuzz_color, [0.65, 0.75, 1.0], "the fuzz takes the colour the line gives it, not the preset's");
+
+    let mut s = Session::new();
+    let out = s.eval(
+        r#"
+        hero = sphere(0.5, z0=0.5) | mat("hero", base=(0.8, 0.2, 0.1), rough=0.3)
+        hero | hero(true)
+        stage = studio_cyclorama(size=20, color=(0.14,0.15,0.17), rough=0.85)
+        rig = env("studio_soft", ev=0.0, rot=35)
+            + area_light("key", size=(2.5,1.5), ev=4.2, temp=5600) | aim(hero, az=38, el=42, dist=5)
+            + area_light("rim", size=(1.0,3.0), ev=3.5, temp=7500) | aim(hero, az=-140, el=25, dist=4.5)
+        cam = camera(fov=45, fstop=4.0, focus=hero) | frame(hero, fill=0.72, az=32, el=22)
+        other = camera(fov=90)
+        render(cam, engine="pt", res=(64, 64), spp=1, tone="agx", strict=false)
+        "#,
+        false,
+    );
+    assert!(out.rendered && out.summary.contains(":pt 1spp"), "{}", out.summary);
+    assert!((s.scene.camera.fov_y_deg - 45.0).abs() < 0.2, "the render takes cam's camera, not the one made after it: fov {}", s.scene.camera.fov_y_deg);
+    let (_, _, fwd) = s.scene.camera.basis();
+    let want = (s.scene.hero_bounds(false, 0).center() - s.scene.camera.pos).dot(fwd);
+    assert!((s.scene.camera.focus_distance - want).abs() < 1e-3, "focused on the hero from where `frame` set the camera: {} against {want}", s.scene.camera.focus_distance);
+}
+
+/// `aim` with a point on a light does not aim at the point: the light stands round the hero's centre as it
+/// did on the pin, where ten of the studio's eleven scripts wrote their fills so, and the summary says so
+/// once a script, with the light's place and whether its `pos=` is left. A distance in `focus=` still sets
+/// the camera's focus.
+#[test]
+fn test_aim_at_a_point_on_a_light_says_so_once_and_moves_no_light() {
+    let script = |aim: &str| {
+        format!(
+            r#"
+        hero = sphere(0.3, z0=0.3)
+        hero | hero(true)
+        fill = area_light("fill", size=(4, 2), ev=0.5, pos=(0, -3.5, 2.5)) | {aim}
+        rim = area_light("rim", size=(6, 3), ev=3.0, pos=(1.5, 14, 7.0)) | {aim}
+        bare = area_light("bare", size=(1, 1), ev=1.0) | {aim}
+        env("studio_soft")
+        render(engine="pt", res=(64, 64), spp=1, denoise="off", strict=false)
+        "#
+        )
+    };
+    let mut aimed = Session::new();
+    let with = aimed.eval(&script("aim(target=(0.3, 2.8, 0.6))"), false);
+    assert!(with.rendered, "{}", with.summary);
+    assert!(
+        with.summary.contains("line 4: aim(target=(0.3, 2.8, 0.6)): a point is not aimed at; the light stands 4.0 m from the hero's centre at 38/42 degrees, its pos= left"),
+        "{}",
+        with.summary
+    );
+    assert_eq!(with.summary.matches("a point is not aimed at").count(), 1, "said once a script: {}", with.summary);
+    let mut plain = Session::new();
+    let without = plain.eval(&script("aim()"), false);
+    assert!(without.rendered, "{}", without.summary);
+    assert!(!without.summary.contains("a point is not aimed at"), "{}", without.summary);
+    for (a, b) in aimed.scene.lights.iter().zip(plain.scene.lights.iter()) {
+        assert_eq!(a.pos, b.pos, "a light aimed at a point stands where one aimed at nothing does");
+        assert_eq!(a.dir, b.dir);
+    }
+    // A light whose call gave no `pos=` has none to leave, and the note does not say it has.
+    let mut bare = Session::new();
+    let out = bare.eval(
+        r#"
+        hero = sphere(0.3, z0=0.3)
+        hero | hero(true)
+        bare = area_light("bare", size=(1, 1), ev=1.0) | aim((1, 2, 3))
+        env("studio_soft")
+        render(engine="pt", res=(64, 64), spp=1, denoise="off", strict=false)
+        "#,
+        false,
+    );
+    assert!(out.rendered, "{}", out.summary);
+    assert!(out.summary.contains("line 4: aim((1, 2, 3)): a point is not aimed at; the light stands 4.0 m from the hero's centre at 38/42 degrees\n"), "{}", out.summary);
+}
