@@ -1425,6 +1425,18 @@ impl Default for RenderConfig {
     }
 }
 
+impl RenderConfig {
+    /// Whether the `pt` post-fx needs the whole frame rather than bands: the À-Trous denoiser, bloom with
+    /// its glare and dispersion, and full-frame auto-exposure.
+    pub const fn pt_needs_whole_frame(&self) -> bool {
+        matches!(self.engine, RenderEngineKind::Path)
+            && (!matches!(self.denoise, DenoiseMode::Off)
+                || self.bloom_strength > 1e-4
+                || self.lens_dispersion > 1e-4
+                || self.auto_exposure)
+    }
+}
+
 /// Authored Cycles path limits and per-sample mean RGB clamps. Zero disables a clamp.
 #[derive(Clone, Copy, Debug)]
 pub struct CyclesSampling {
@@ -1699,5 +1711,38 @@ mod volume_tests {
             }
             assert!((sum - 1.0).abs() < 1e-3, "HG integral for g={g} was {sum}");
         }
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn pt_post_fx_that_skips_the_bands_needs_the_whole_frame() {
+        let mut cfg = RenderConfig {
+            engine: RenderEngineKind::Path,
+            denoise: DenoiseMode::Off,
+            bloom_strength: 0.0,
+            ..RenderConfig::default()
+        };
+        assert!(!cfg.pt_needs_whole_frame());
+        cfg.denoise = DenoiseMode::Atrous5x5;
+        assert!(cfg.pt_needs_whole_frame());
+        cfg.denoise = DenoiseMode::Fast3x3;
+        assert!(cfg.pt_needs_whole_frame());
+        cfg.denoise = DenoiseMode::Off;
+        cfg.bloom_strength = 0.03;
+        assert!(cfg.pt_needs_whole_frame());
+        cfg.bloom_strength = 0.0;
+        cfg.lens_dispersion = 0.5;
+        assert!(cfg.pt_needs_whole_frame());
+        cfg.lens_dispersion = 0.0;
+        cfg.auto_exposure = true;
+        assert!(cfg.pt_needs_whole_frame());
+        cfg.auto_exposure = false;
+        cfg.bloom_strength = 0.03;
+        cfg.engine = RenderEngineKind::Fast;
+        assert!(!cfg.pt_needs_whole_frame());
     }
 }

@@ -165,6 +165,7 @@ Render options:
   --turntable-bench N      Benchmark N consecutive Real-Time orbit frames (reusing BVH/IBL + TAA)
   --tone agx|agx_punchy|pbr_neutral|aces|filmic|standard  Tone mapper (default: agx)
   --denoise atrous|fast|off  Zero-ML À-Trous denoiser (default: atrous)
+  --bloom FLOAT             Glare strength, 0 disables it (default: 0.03)
   --env PRESET|path.exr|hdr|png|jpg  studio_soft|studio_3point|product_dark_rim|arch_overcast|clear_day_sky|golden_hour_sky|sky or custom map
   --env-rot DEG            Environment HDRI azimuth rotation in degrees (default: 0.0)
   --env-ev FLOAT           Environment HDRI exposure EV offset (default: 0.0)
@@ -275,6 +276,7 @@ fn cmd_render(args: &[String]) -> ExitCode {
                     _ => DenoiseMode::Atrous5x5,
                 };
             }
+            "--bloom" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { cfg.bloom_strength = v; } }
             "--env" if i + 1 < args.len() => { i += 1; env_name = args[i].clone(); }
             "--env-rot" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { env_rot = Some(v); } }
             "--env-ev" if i + 1 < args.len() => { i += 1; if let Ok(v) = args[i].parse() { env_ev = Some(v); } }
@@ -619,13 +621,15 @@ fn cmd_render(args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    // Constant-memory (<32 MB) tiled streaming PNG path for >2MP CPU renders (e.g. 4K)
+    // CPU frames over 2 MP (Full HD and up, e.g. 4K) written to PNG alone stream in bands, which hold
+    // no `pt` post-fx: a `pt` frame that denoises, blooms, disperses or auto-exposes holds the whole frame.
     if backend == BackendPref::Cpu
         && out_png.is_some()
         && out_exr.is_none()
         && sheet_kind.is_none()
         && (session.config.width as u64 * session.config.height as u64) > 2_000_000
         && session.scene.focus.is_none()
+        && !session.config.pt_needs_whole_frame()
     {
         let p = out_png.as_ref().unwrap();
         let bvh = jolteon_bvh::SceneBvh::build(
@@ -739,7 +743,8 @@ fn cmd_eval(args: &[String]) -> ExitCode {
         s
     };
 
-    // Constant-memory (<32 MB) streaming PNG path for >2MP CPU eval scripts (e.g. 4K)
+    // PNG alone on the CPU: `eval_to_png_auto` streams frames over 2 MP (Full HD and up, e.g. 4K) unless
+    // their `pt` post-fx or focus needs the whole frame.
     if backend == BackendPref::Cpu && out_png.is_some() && out_exr.is_none() && sheet_kind.is_none() {
         let p = out_png.as_ref().unwrap();
         let res = match session.eval_to_png_auto(&code, strict, Path::new(p)) {

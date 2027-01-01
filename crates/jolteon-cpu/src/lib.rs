@@ -257,10 +257,16 @@ pub fn render_contact_sheet_with(
     Ok(encode::compose_contact_sheet(&tiles, tile_w, tile_h, cols, rows))
 }
 
-/// Constant-memory (`<32 MB` peak RSS at 4K `3840×2160`!) tiled streaming renderer + streaming PNG encoder.
+/// Tiled streaming renderer + streaming PNG encoder, with no full-frame AOV or RGBA8 buffer: a 64-row
+/// band and, for `pt`, the error tail at `0.4 B` per pixel. Peak RSS under `/usr/bin/time -l` on an
+/// Apple M5 Ultra: `19 MB` at 4K `3840×2160` and `35 MB` at 8K `7680×4320` for `pt`, `14 MB` at 4K
+/// for `fast` and `realtime`.
 /// Renders 64-row horizontal bands in parallel across CPU cores, tonemaps + dithers per band,
 /// streams Paeth+fixed-Huffman `IDAT` chunks directly to `writer`, and evaluates all 9 `--strict`
-/// invariants via `StreamingAuditAccum` without allocating full-frame AOV or RGBA8 buffers.
+/// invariants via `StreamingAuditAccum`.
+///
+/// The bands run none of the `pt` post-fx. A `pt` frame for which `RenderConfig::pt_needs_whole_frame`
+/// says so is the caller's to render whole, with `render_scene_with_cache`.
 pub fn render_scene_streaming_png<W: std::io::Write>(
     scene: &Scene,
     bvh: &SceneBvh,
@@ -275,6 +281,12 @@ pub fn render_scene_streaming_png<W: std::io::Write>(
 
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = std::time::Instant::now();
+
+    // The bands run none of the `pt` post-fx, so they would drop it silently.
+    debug_assert!(
+        !cfg.pt_needs_whole_frame(),
+        "render_scene_streaming_png would drop the pt post-fx: the caller holds the whole frame when pt_needs_whole_frame() says so"
+    );
 
     let w = cfg.width as usize;
     let h = cfg.height as usize;
@@ -327,6 +339,8 @@ pub fn render_scene_streaming_png<W: std::io::Write>(
     let mut band_obj_id = vec![0u32; band_cap];
     let mut band_rgba = vec![0u8; band_cap * 4];
     let mut total_conv = 0u64;
+    let mut errors = path_cycles::ErrorTail::new(w * h);
+    let mut band_err = vec![0.0f32; band_cap];
 
     let mut y0 = 0usize;
     while y0 < h {
@@ -345,12 +359,16 @@ pub fn render_scene_streaming_png<W: std::io::Write>(
                 &mut band_beauty[..npx],
                 &mut band_alpha[..npx],
                 &mut band_obj_id[..npx],
+                &mut band_err[..npx],
                 &mut audit_acc.light_energy,
                 &mut audit_acc.env_energy,
                 &mut audit_acc.shadow_hits,
                 &mut audit_acc.shadow_tests,
                 &mut total_conv,
             );
+            for e in &band_err[..npx] {
+                errors.push(*e);
+            }
             // Tonemap band rows in parallel
             let b_ptr = band_beauty.as_ptr() as usize;
             let a_ptr = band_alpha.as_ptr() as usize;
@@ -364,21 +382,9 @@ pub fn render_scene_streaming_png<W: std::io::Write>(
                 let o_row = unsafe { std::slice::from_raw_parts((o_ptr as *const u32).add(off), w) };
                 let r_row = unsafe { std::slice::from_raw_parts_mut((r_ptr as *mut u8).add(off * 4), w * 4) };
                 for px in 0..w {
-                    let raw = b_row[px];
-                    let lin = if raw.is_finite() { raw * exp_scale } else { Vec3::ZERO };
-                    let mapped = postfx::apply_tonemap(lin, cfg.tonemap);
-                    let d1 = interleaved_gradient_noise(px as u32, py as u32);
-                    let d2 = interleaved_gradient_noise(px as u32 + 17, py as u32 + 31);
-                    let dither = (d1 - d2) * (0.5 / 255.0);
-                    let r = (fast_linear_to_srgb(mapped.x) + dither).clamp(0.0, 1.0);
-                    let g = (fast_linear_to_srgb(mapped.y) + dither).clamp(0.0, 1.0);
-                    let b = (fast_linear_to_srgb(mapped.z) + dither).clamp(0.0, 1.0);
                     let a = if cfg.transparent_bg && o_row[px] == 0 { 0.0 } else { a_row[px].clamp(0.0, 1.0) };
-                    let o = px * 4;
-                    r_row[o] = (r * 255.0 + 0.5) as u8;
-                    r_row[o + 1] = (g * 255.0 + 0.5) as u8;
-                    r_row[o + 2] = (b * 255.0 + 0.5) as u8;
-                    r_row[o + 3] = (a * 255.0 + 0.5) as u8;
+                    let rgba = postfx::resolve_pixel(b_row[px], cfg.tonemap, exp_scale, px as u32, py as u32, a);
+                    r_row[px * 4..px * 4 + 4].copy_from_slice(&rgba);
                 }
             });
         } else {
@@ -479,7 +485,8 @@ pub fn render_scene_streaming_png<W: std::io::Write>(
     png.finish().map_err(|e| format!("stream png finish: {e}"))?;
 
     if cfg.engine == RenderEngineKind::Path {
-        audit_acc.converged_pct = 100.0 * total_conv as f32 / (w * h).max(1) as f32;
+        audit_acc.noise_p95 = errors.p95();
+        audit_acc.converged_pct = 100.0 * (total_conv as f32 / (w * h).max(1) as f32);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
