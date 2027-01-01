@@ -282,6 +282,11 @@ inline float3 decode_oct_u32(uint packed) {
     return normalize(float3(x, y, z));
 }
 
+inline float3 inst_xform_point(GpuInstance inst, float3 p) {
+    float4 q = float4(p, 1.0f);
+    return float3(dot(inst.xform_r0, q), dot(inst.xform_r1, q), dot(inst.xform_r2, q));
+}
+
 inline float3 inst_xform_dir(GpuInstance inst, float3 v) {
     return float3(dot(inst.xform_r0.xyz, v), dot(inst.xform_r1.xyz, v), dot(inst.xform_r2.xyz, v));
 }
@@ -427,6 +432,17 @@ struct HitInfo {
     uint prim_id;
 };
 
+// How far along its way a ray that leaves a surface starts: a tenth of a millimetre, where the CPU path
+// tracer starts its own. A face the ray meets inside this margin is not looked for. The hardware's
+// distance on a long, thin face is not one answer from one build of the structure to the next (it stood
+// 0.08 to 0.19 m from the face's own, on faces 1,400 m long), and such a face came back for rays that
+// leave a surface beside it; every face is now read on its vertices and a face the ray does not meet is
+// passed at any distance, so the start has nothing to cover. A millimetre was tried and is not kept: it
+// passes the bounce the reed it would meet within that millimetre, and the floor alone moved 103,036 px
+// of a studio's canal frame and 771,388 of a lake's, where the reed and grass bakes are cards of no
+// thickness along the water, and set the river 1.4% of its light further from the CPU's own frame.
+constant float BOUNCE_T_MIN = 1e-4f;
+
 inline float2 apply_uv_xform(float2 uv, float4 xform, float rot) {
     float u = uv.x * xform.z;
     float v = uv.y * xform.w;
@@ -494,29 +510,83 @@ inline bool hw_closest(
 
 constant float SHORT_RANGE = 0.05f;
 
-// Faces at one distance for a ray (co-planar, or met at a corner) come back in an order that changes
-// from one build of the structure to the next, and now and then the intersector returns one a ulp behind
-// another: the nearest face wins, and at one distance the least (instance, primitive) id. The query
-// commits nothing, as a commit hides the faces at or beyond the committed distance, and reads from a few
-// ulp below the distance, as a face at a bound itself is not reported.
-inline bool least_face_above(
-    instance_acceleration_structure accel,
+// A face's own answer to a ray, in fp32 on the three vertices the structure was built from: its distance
+// and barycentrics where the ray meets it inside [t_min, t_max], and false where it does not. The
+// hardware's distance is not read: on a long, thin face it stood 0.08 to 0.19 m from the face's own, and
+// the face came back for rays that leave a surface beside it, its plane 0.08 m behind their origin. An
+// instanced face is read in world space, as `resolve_surface` reads it.
+inline bool face_hit(
+    uint inst_id,
+    uint prim_id,
+    device const GpuVertex* verts,
+    device const uint* tri_indices,
+    device const GpuInstance* instances,
     float3 o,
     float3 d,
     float t_min,
     float t_max,
+    thread HitInfo& hit
+) {
+    GpuInstance inst = instances[inst_id];
+    uint vert_off = as_type<uint>(inst.nrm_r0.w);
+    uint tri_off = as_type<uint>(inst.nrm_r1.w);
+    uint idx_base = (tri_off + prim_id) * 3u;
+    float3 p0 = inst_xform_point(inst, verts[vert_off + tri_indices[idx_base]].pos_u.xyz);
+    float3 p1 = inst_xform_point(inst, verts[vert_off + tri_indices[idx_base + 1u]].pos_u.xyz);
+    float3 p2 = inst_xform_point(inst, verts[vert_off + tri_indices[idx_base + 2u]].pos_u.xyz);
+    float3 e1 = p1 - p0;
+    float3 e2 = p2 - p0;
+    float3 h = cross(d, e2);
+    float inv_det = 1.0f / dot(e1, h);
+    float3 s = o - p0;
+    float u = dot(s, h) * inv_det;
+    float3 q = cross(s, e1);
+    float v = dot(d, q) * inv_det;
+    float t = dot(e2, q) * inv_det;
+    // The bounds of the face are read with a tolerance: a ray that meets a quad on the diagonal of its two
+    // triangles meets the edge of each, and in fp32 one reads a hair beyond it.
+    if (!(isfinite(t) && u >= -1e-5f && v >= -1e-5f && u + v <= 1.0f + 1e-5f && t >= t_min && t <= t_max)) return false;
+    hit.t = t;
+    hit.u = u;
+    hit.v = v;
+    hit.inst_id = inst_id;
+    hit.prim_id = prim_id;
+    return true;
+}
+
+// The faces in a window of the hardware's distances, from `lo` to `hi`, that the ray meets inside
+// [ray_t_min, ray_t_max]: the least above the key, by its own distance and then the least (instance,
+// primitive) id. Faces at one distance for a ray (co-planar, or met at a corner) come back in an order
+// that changes from one build of the structure to the next, and the hardware's own distances are not
+// the faces', so every face is read on its vertices and ordered by what it says. A face the ray
+// misses, or whose own distance stands outside the ray's range, is passed as an alpha mask passes one.
+// Nothing is committed, as a commit hides the faces at or beyond the committed distance, and a face at
+// a bound itself is not reported. The face `read_inst`, `read_prim` is left out: its caller has read it.
+inline bool least_face_above(
+    instance_acceleration_structure accel,
+    float3 o,
+    float3 d,
+    float lo,
+    float hi,
+    float ray_t_min,
+    float ray_t_max,
     uint mask,
     float key_t,
     uint key_inst,
     uint key_prim,
+    uint read_inst,
+    uint read_prim,
+    device const GpuVertex* verts,
+    device const uint* tri_indices,
+    device const GpuInstance* instances,
     thread HitInfo& out
 ) {
-    if (!(t_min < t_max)) return false;
+    if (!(lo < hi)) return false;
     ray r;
     r.origin = o;
     r.direction = d;
-    r.min_distance = t_min;
-    r.max_distance = t_max;
+    r.min_distance = lo;
+    r.max_distance = hi;
 
     intersection_params p;
     p.assume_geometry_type(geometry_type::triangle);
@@ -528,15 +598,12 @@ inline bool least_face_above(
         if (q.get_candidate_intersection_type() != intersection_type::triangle) continue;
         uint inst = q.get_candidate_instance_id();
         uint prim = q.get_candidate_primitive_id();
-        float t = q.get_candidate_triangle_distance();
-        if (t < key_t || (t == key_t && (inst < key_inst || (inst == key_inst && prim <= key_prim)))) continue;
-        if (found && (out.t < t || (out.t == t && (out.inst_id < inst || (out.inst_id == inst && out.prim_id <= prim))))) continue;
-        out.inst_id = inst;
-        out.prim_id = prim;
-        out.t = t;
-        float2 bary = q.get_candidate_triangle_barycentric_coord();
-        out.u = bary.x;
-        out.v = bary.y;
+        if (inst == read_inst && prim == read_prim) continue;
+        HitInfo face;
+        if (!face_hit(inst, prim, verts, tri_indices, instances, o, d, ray_t_min, ray_t_max, face)) continue;
+        if (face.t < key_t || (face.t == key_t && (face.inst_id < key_inst || (face.inst_id == key_inst && face.prim_id <= key_prim)))) continue;
+        if (found && (out.t < face.t || (out.t == face.t && (out.inst_id < face.inst_id || (out.inst_id == face.inst_id && out.prim_id <= face.prim_id))))) continue;
+        out = face;
         found = true;
     }
     return found;
@@ -567,14 +634,14 @@ inline bool hw_closest(
     if (t_max - t_min <= SHORT_RANGE) {
         float key_t = -1.0f;
         uint key_inst = 0u, key_prim = 0u;
-        for (int k = 0; k < 8; ++k) {
-            if (!least_face_above(accel, o, d, nextafter(t_min, -INFINITY), t_max, mask, key_t, key_inst, key_prim, best)) break;
+        for (int k = 0; k < 16; ++k) {
+            if (!least_face_above(accel, o, d, nextafter(t_min, -INFINITY), t_max, t_min, t_max, mask, key_t, key_inst, key_prim, INVALID_PRIM, INVALID_PRIM, verts, tri_indices, instances, best)) break;
             if (!has_alpha_mask || tri_passes_alpha_mask(best.inst_id, best.prim_id, float2(best.u, best.v), verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels)) {
                 return true;
             }
-            key_t = best.t + 1e-4f;
-            key_inst = INVALID_PRIM;
-            key_prim = INVALID_PRIM;
+            key_t = best.t;
+            key_inst = best.inst_id;
+            key_prim = best.prim_id;
         }
         best.inst_id = INVALID_PRIM;
         best.prim_id = INVALID_PRIM;
@@ -591,7 +658,9 @@ inline bool hw_closest(
     inter.assume_geometry_type(geometry_type::triangle);
     inter.force_opacity(forced_opacity::opaque);
 
-    int steps = has_alpha_mask ? 8 : 1;
+    // A masked face and a face the hardware hands back that the ray does not meet are passed alike, and
+    // a step passes the faces of one window whole.
+    int steps = has_alpha_mask ? 16 : 8;
     for (int s = 0; s < steps; ++s) {
         auto res = inter.intersect(r, accel, mask);
         if (res.type != intersection_type::triangle) {
@@ -599,45 +668,42 @@ inline bool hw_closest(
             best.prim_id = INVALID_PRIM;
             return false;
         }
-        // The faces at the hit's distance and the few ulp below it, nearest and least id first.
+        // The intersector's face, read on its vertices. Where its own distance stands beyond the one the
+        // hardware gave it, a face the hardware ranks between the two is hidden behind it, so the window
+        // runs up to the face's own distance: five `nextafter` steps below the hit's distance and as many
+        // above the farther of the two, as a face at a bound itself is not reported, and one step more, as
+        // the next window starts where this one ends and the intersector reports nothing at its start.
+        HitInfo own;
+        bool own_left = face_hit(res.instance_id, res.primitive_id, verts, tri_indices, instances, o, d, t_min, t_max, own);
+        float hi = own_left ? max(res.distance, own.t) : res.distance;
         float lo = max(res.distance, r.min_distance);
-        for (int e = 0; e < 5; ++e) lo = nextafter(lo, -INFINITY);
+        for (int e = 0; e < 5; ++e) {
+            hi = nextafter(hi, INFINITY);
+            lo = nextafter(lo, -INFINITY);
+        }
+        float end = nextafter(hi, INFINITY);
         HitInfo tie;
         float key_t = -1.0f;
         uint key_inst = 0u, key_prim = 0u;
-        bool own = false;
-        for (int k = 0; k < 16 && least_face_above(accel, o, d, lo, nextafter(res.distance, INFINITY), mask, key_t, key_inst, key_prim, tie); ++k) {
-            float query_t = tie.t;
-            if (tie.inst_id == res.instance_id && tie.prim_id == res.primitive_id) {
-                tie.t = res.distance;
-                tie.u = res.triangle_barycentric_coord.x;
-                tie.v = res.triangle_barycentric_coord.y;
-                own = true;
+        for (int k = 0; k < 16; ++k) {
+            bool any = least_face_above(accel, o, d, lo, end, t_min, t_max, mask, key_t, key_inst, key_prim, own_left ? own.inst_id : INVALID_PRIM, own_left ? own.prim_id : INVALID_PRIM, verts, tri_indices, instances, tie);
+            if (own_left && (!any || own.t < tie.t || (own.t == tie.t && (own.inst_id < tie.inst_id || (own.inst_id == tie.inst_id && own.prim_id <= tie.prim_id))))) {
+                tie = own;
+                own_left = false;
+            } else if (!any) {
+                break;
             }
             if (!has_alpha_mask || tri_passes_alpha_mask(tie.inst_id, tie.prim_id, float2(tie.u, tie.v), verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels)) {
                 best = tie;
                 return true;
             }
-            // The next pass is keyed on the distance the query reported, as the query's distances order the
-            // faces; the intersector's for the same face may stand an ulp off it.
-            key_t = query_t;
+            key_t = tie.t;
             key_inst = tie.inst_id;
             key_prim = tie.prim_id;
         }
-        if (!own) {
-            // The query did not hand back the intersector's own face: it stands where the intersector put it,
-            // and an alpha mask tests it there.
-            tie.inst_id = res.instance_id;
-            tie.prim_id = res.primitive_id;
-            tie.t = res.distance;
-            tie.u = res.triangle_barycentric_coord.x;
-            tie.v = res.triangle_barycentric_coord.y;
-            if (!has_alpha_mask || tri_passes_alpha_mask(tie.inst_id, tie.prim_id, float2(tie.u, tie.v), verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels)) {
-                best = tie;
-                return true;
-            }
-        }
-        r.min_distance = res.distance + 1e-4f;
+        // The window's faces are read whole; the next step starts past it. A window that holds more faces
+        // than the loop passes is left behind with them, as a co-planar stack was at its step of 1e-4.
+        r.min_distance = hi;
         if (r.min_distance >= r.max_distance) break;
     }
     best.inst_id = INVALID_PRIM;
@@ -645,9 +711,105 @@ inline bool hw_closest(
     return false;
 }
 
+// Whether the ray meets, inside [t_min, t_max], a face of `mask` that blocks it: any face the ray meets
+// where no mask is read, and where one is, a face whose mask passes. The any-hit stage once stopped at
+// the first face the hardware handed back and took it for a blocker: on the river's 1,400 m face that was
+// a face whose plane stood 0.08 m behind the ray's origin. Now every face is read on its vertices, and a
+// window at a time as `hw_closest` reads them: the intersector's face first, then the faces the hardware
+// places at that distance and the few ulp about it. The next window starts where this one is read to,
+// so only the faces read are behind it: a face the ray does not meet, or passes under its mask, no longer
+// steps the ray to its hardware distance whole, which hid every face at that distance, a blocker among
+// them. Where no mask is read the ray's range alone ends the search, where before eight faces the ray
+// missed let it through with the ninth a blocker still to come. A shadow needs any face the ray meets
+// and not the nearest by the rule, so the faces at one distance are not ordered here. The any-hit stage
+// is the first test where no mask is read: where it hands back a face the ray meets, the ray is blocked
+// and nothing more is read.
+inline bool hw_meets(
+    instance_acceleration_structure accel,
+    bool masked,
+    device const GpuVertex* verts,
+    device const uint* tri_indices,
+    device const uint* tri_mats,
+    device const GpuInstance* instances,
+    device const GpuMaterial* mats,
+    device const GpuTexDesc* tex_descs,
+    device const uchar* tex_pixels,
+    float3 o,
+    float3 d,
+    float t_min,
+    float t_max,
+    uint mask
+) {
+    ray r;
+    r.origin = o;
+    r.direction = d;
+    r.min_distance = t_min;
+    r.max_distance = t_max;
+
+    if (!masked) {
+        intersector<triangle_data, instancing> any;
+        any.assume_geometry_type(geometry_type::triangle);
+        any.force_opacity(forced_opacity::opaque);
+        any.accept_any_intersection(true);
+        auto first = any.intersect(r, accel, mask);
+        if (first.type != intersection_type::triangle) return false;
+        HitInfo hit;
+        if (face_hit(first.instance_id, first.primitive_id, verts, tri_indices, instances, o, d, t_min, t_max, hit)) return true;
+    }
+
+    intersector<triangle_data, instancing> inter;
+    inter.assume_geometry_type(geometry_type::triangle);
+    inter.force_opacity(forced_opacity::opaque);
+    // Under a mask sixteen windows, as before: a ray that passes more cut-out faces than these, each at
+    // its own distance, is let through with them. Where no mask is read, the ray's range alone ends it.
+    int windows = masked ? 16 : 0x7FFFFFFF;
+    for (int s = 0; s < windows && r.min_distance < r.max_distance; ++s) {
+        auto res = inter.intersect(r, accel, mask);
+        if (res.type != intersection_type::triangle) return false;
+        // The intersector's face, read on its vertices and tested first: where it blocks, the ray is
+        // blocked, whichever face at one distance the rule would have chosen.
+        HitInfo own;
+        bool own_left = face_hit(res.instance_id, res.primitive_id, verts, tri_indices, instances, o, d, t_min, t_max, own);
+        if (own_left && (!masked || tri_passes_alpha_mask(own.inst_id, own.prim_id, float2(own.u, own.v), verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels))) {
+            return true;
+        }
+        // The window as `hw_closest` reads it: five `nextafter` steps below the hit's distance and as many
+        // above the farther of the two, and one step more, as the next one starts where this one ends. The
+        // ray's own start is a floor of it, so a window always ends beyond where the last one did.
+        float hi = own_left ? max(res.distance, own.t) : max(res.distance, r.min_distance);
+        float lo = max(res.distance, r.min_distance);
+        for (int e = 0; e < 5; ++e) {
+            hi = nextafter(hi, INFINITY);
+            lo = nextafter(lo, -INFINITY);
+        }
+        float end = nextafter(hi, INFINITY);
+        HitInfo tie;
+        float key_t = -1.0f;
+        uint key_inst = 0u, key_prim = 0u;
+        for (int k = 0; k < 16; ++k) {
+            bool any = least_face_above(accel, o, d, lo, end, t_min, t_max, mask, key_t, key_inst, key_prim, own_left ? own.inst_id : INVALID_PRIM, own_left ? own.prim_id : INVALID_PRIM, verts, tri_indices, instances, tie);
+            if (own_left && (!any || own.t < tie.t || (own.t == tie.t && (own.inst_id < tie.inst_id || (own.inst_id == tie.inst_id && own.prim_id <= tie.prim_id))))) {
+                tie = own;
+                own_left = false;
+            } else if (!any) {
+                break;
+            }
+            if (!masked || tri_passes_alpha_mask(tie.inst_id, tie.prim_id, float2(tie.u, tie.v), verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels)) {
+                return true;
+            }
+            key_t = tie.t;
+            key_inst = tie.inst_id;
+            key_prim = tie.prim_id;
+        }
+        // The window's faces are read whole; the next one starts past it. A window that holds more faces
+        // than the loop passes is left behind with them, as a co-planar stack was at its step of 1e-4.
+        r.min_distance = hi;
+    }
+    return false;
+}
+
 inline bool hw_occluded(
     instance_acceleration_structure accel,
-    bool has_alpha_mask,
     device const GpuVertex* verts,
     device const uint* tri_indices,
     device const uint* tri_mats,
@@ -661,60 +823,15 @@ inline bool hw_occluded(
     float t_max,
     uint ray_mask = MASK_ALL_SHADOW
 ) {
-    ray r;
-    r.origin = o;
-    r.direction = d;
-    r.min_distance = t_min;
-    r.max_distance = t_max;
-
-    intersector<triangle_data, instancing> inter;
-    inter.assume_geometry_type(geometry_type::triangle);
-    inter.force_opacity(forced_opacity::opaque);
-    if (!has_alpha_mask) {
-        inter.accept_any_intersection(true);
-        return inter.intersect(r, accel, ray_mask).type != intersection_type::none;
+    // Two-stage mask-aware reject: solid blockers terminate on the first face the ray meets without
+    // testing alpha masks; the masked faces are read after them.
+    uint solid_mask = ray_mask & MASK_ALL_SHADOW & (MASK_OPAQUE_SHADOW | MASK_TRANS_SHADOW | MASK_FLAG_SHADOW);
+    if (solid_mask != 0u && hw_meets(accel, false, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o, d, t_min, t_max, solid_mask)) {
+        return true;
     }
-    // Two-stage mask-aware reject: solid blockers terminate on first hit without looping over opaque geometry.
-    uint solid_mask = ray_mask & (MASK_OPAQUE_SHADOW | MASK_TRANS_SHADOW | MASK_FLAG_SHADOW);
-    if (solid_mask != 0u) {
-        inter.accept_any_intersection(true);
-        if (inter.intersect(r, accel, solid_mask).type != intersection_type::none) {
-            return true;
-        }
-    }
-    uint alpha_mask = ray_mask & MASK_ALPHA_SHADOW;
+    uint alpha_mask = ray_mask & MASK_ALL_SHADOW & MASK_ALPHA_SHADOW;
     if (alpha_mask == 0u) return false;
-    inter.accept_any_intersection(false);
-    for (int s = 0; s < 8; ++s) {
-        auto res = inter.intersect(r, accel, alpha_mask);
-        if (res.type != intersection_type::triangle) return false;
-        // The faces at the hit's distance and the few ulp below it, nearest and least id first.
-        float lo = max(res.distance, r.min_distance);
-        for (int e = 0; e < 5; ++e) lo = nextafter(lo, -INFINITY);
-        HitInfo tie;
-        float key_t = -1.0f;
-        uint key_inst = 0u, key_prim = 0u;
-        bool own = false;
-        for (int k = 0; k < 16 && least_face_above(accel, o, d, lo, nextafter(res.distance, INFINITY), alpha_mask, key_t, key_inst, key_prim, tie); ++k) {
-            bool is_own = tie.inst_id == res.instance_id && tie.prim_id == res.primitive_id;
-            own |= is_own;
-            float2 bary = is_own ? res.triangle_barycentric_coord : float2(tie.u, tie.v);
-            if (tri_passes_alpha_mask(tie.inst_id, tie.prim_id, bary, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels)) {
-                return true;
-            }
-            key_t = tie.t;
-            key_inst = tie.inst_id;
-            key_prim = tie.prim_id;
-        }
-        // The query did not hand back the intersector's own face: an alpha mask tests it where the
-        // intersector put it.
-        if (!own && tri_passes_alpha_mask(res.instance_id, res.primitive_id, res.triangle_barycentric_coord, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels)) {
-            return true;
-        }
-        r.min_distance = res.distance + 1e-4f;
-        if (r.min_distance >= r.max_distance) return false;
-    }
-    return false;
+    return hw_meets(accel, true, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, o, d, t_min, t_max, alpha_mask);
 }
 
 // ── Environment Evaluation & 2D CDF Importance Sampling ──────────────────────
@@ -2670,10 +2787,10 @@ inline float3 shadow_transmittance(instance_acceleration_structure accel, uint f
                                    float3 o, float3 d, float max_t) {
     bool masked = (flags & 2u) != 0u;
     if ((flags & 1u) == 0u) {
-        return hw_occluded(accel, masked, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, 1e-4f, max_t, MASK_ALL_SHADOW) ? 0.0f : 1.0f;
+        return hw_occluded(accel, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, 1e-4f, max_t, MASK_ALL_SHADOW) ? 0.0f : 1.0f;
     }
     // Stage 1: Fast any-hit reject against pure opaque blockers + camera-invisible flag cards.
-    if (hw_occluded(accel, false, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, 1e-4f, max_t, MASK_OPAQUE_SHADOW | MASK_FLAG_SHADOW)) {
+    if (hw_occluded(accel, verts, tri_indices, tri_mats, instances, mats, descs, pixels, o, d, 1e-4f, max_t, MASK_OPAQUE_SHADOW | MASK_FLAG_SHADOW)) {
         return float3(0.0f);
     }
     // Stage 2: Only traverse transmissive (and alpha-masked) instances if no opaque blocker hit.
@@ -3024,7 +3141,7 @@ inline float3 vol_raymarch_single_scatter(
                 float phase = vol_eval_hg(dot(ray_d, wi), g);
                 float3 unocc = lrad * (phase * w_pick / max(lpdf, 1e-5f));
                 if (max(max(unocc.x, unocc.y), unocc.z) > 1e-4f) {
-                    if (!hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, p, wi, 1e-3f, ldist - 1e-3f)) {
+                    if (!hw_occluded(accel, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, p, wi, 1e-3f, ldist - 1e-3f)) {
                         float l_tr = exp(-vol_optical_depth(p, wi, min(ldist, max_d), eh));
                         l_sum += unocc * l_tr;
                     }
@@ -3165,7 +3282,7 @@ kernel void kernel_realtime(
                             penumbra_px = max(penumbra_px, clamp(r_world * px_per_m, 0.0f, 10.0f));
                         }
                     } else {
-                        occ = hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi, 1e-4f, ldist - 1e-4f);
+                        occ = hw_occluded(accel, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, wi, 1e-4f, ldist - 1e-4f);
                         if (occ && soft_r > 1e-4f) {
                             penumbra_px = max(penumbra_px, clamp(soft_r * 0.25f * px_per_m, 0.0f, 4.0f));
                         }
@@ -3190,7 +3307,7 @@ kernel void kernel_realtime(
         float sr = sqrt(r1);
         float phi = (ign + float(a) * 0.5f) * TAU;
         float3 ad = normalize(t_b * (sr * cos(phi)) + b_b * (sr * sin(phi)) + sp.n * sqrt(max(1.0f - r1, 0.0f)));
-        if (!hw_occluded(accel, has_mask, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, ad, 1e-4f, 1.8f)) {
+        if (!hw_occluded(accel, verts, tri_indices, tri_mats, instances, mats, tex_descs, tex_pixels, sh_o, ad, 1e-4f, 1.8f)) {
             ao_vis += 0.5f;
         }
     }
@@ -4014,7 +4131,7 @@ kernel void kernel_pathtrace(
                     }
                 }
                 ray_d = wi;
-                t_min = 1e-4f;
+                t_min = BOUNCE_T_MIN;
                 t_max = 1e6f;
             }
 
