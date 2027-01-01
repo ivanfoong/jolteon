@@ -2819,26 +2819,29 @@ mod tests {
 
     /// Metal's `hw_closest` breaks a tie by the rule. Of two squares in one plane five metres out, the one
     /// made first, the least (instance, primitive) id at one distance, is returned on every build, in `pt`
-    /// as in `fast`; three ulp apart, the nearer one is returned though it was made second. One ulp apart
-    /// is not held: there the distances are the hardware's to report, and on an M5 Ultra the square made
-    /// first wins 54 of 289 px a ulp behind the other and 3 two ulp behind. Before the rule the
-    /// intersector's own pick stood, and on the studio's sets it changed from one build to the next.
+    /// as in `fast`; one, two and three ulp apart, the nearer one is returned though it was made second.
+    /// Every face is read on its vertices and ordered by its own distance, so a face a ulp behind another
+    /// is not the hardware's to report: with the rule on the hardware's distances alone the square made
+    /// first won 54 of 289 px a ulp behind the other and 3 two ulp behind on an M5 Ultra, and before the
+    /// rule the intersector's own pick stood, and on the studio's sets it changed from one build to the
+    /// next.
     #[test]
     fn gpu_closest_hit_breaks_ties_by_least_id() {
         let Some(ctx) = test_gpu_context() else { return };
         const Y: f32 = 5.0;
-        const ULP: f32 = 4.76837158e-7;
         for cfg in tie_render_configs() {
-            for (y_first, y_second, winner) in [(Y, Y, 1u32), (Y + 3.0 * ULP, Y, 2u32)] {
+            for (ulp, nearer_first, winner) in [(0u32, true, 1u32), (1, true, 1), (1, false, 2), (2, true, 1), (2, false, 2), (3, true, 1), (3, false, 2)] {
                 let mut scene = Scene::default();
                 facing_camera(&mut scene);
                 let red = matte(&mut scene, "red", [0.8, 0.1, 0.1], None);
                 let blue = matte(&mut scene, "blue", [0.1, 0.1, 0.8], None);
+                let far = f32::from_bits(Y.to_bits() + ulp);
+                let (y_first, y_second) = if nearer_first { (Y, far) } else { (far, Y) };
                 facing_square(&mut scene, 1, "first", red, 1.0, y_first, 0.0);
                 facing_square(&mut scene, 2, "second", blue, 1.0, y_second, 0.0);
                 let loser = 3 - winner;
                 let albedo = if winner == 1 { Vec3::new(0.8, 0.1, 0.1) } else { Vec3::new(0.1, 0.1, 0.8) };
-                for _ in 0..16 {
+                for _ in 0..8 {
                     let out = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU render of two squares in one plane");
                     assert!(
                         pixels_of(&out, winner) >= 200,
@@ -2906,10 +2909,11 @@ mod tests {
         }
     }
 
-    /// The rule holds through an alpha mask for a shadow too. Two squares in one plane between a light and
-    /// the floor, both under a mask and one cut out whole, throw the shadow of the whole one, whichever was
-    /// made first and on every build of the structure, in `pt` as in `fast`. Before the rule, where the
-    /// intersector handed back the cut-out square, the step past its hit let the light through.
+    /// A shadow is read a window at a time, and a blocker the hardware ranks at the distance of a face the
+    /// shadow passes is read with it. Two squares in one plane between a light and the floor, both under a
+    /// mask and one cut out whole, throw the shadow of the whole one, whichever was made first and on every
+    /// build of the structure, in `pt` as in `fast`. Before the rule, where the intersector handed back the
+    /// cut-out square, the step past its hit hid the whole one behind it and let the light through.
     #[test]
     fn gpu_alpha_mask_at_a_tie_casts_the_shadow_of_its_neighbour() {
         use jolteon_cpu::fixtures::make_plane;
@@ -2994,4 +2998,238 @@ mod tests {
             assert!((depth - 4.97).abs() < 2e-4, "{:?}: the pane's hit is at its own distance, got {depth:.6}", cfg.engine);
         }
     }
+
+    /// A box centred at `pos`: `sx` by `sy` by `sz`, its own mesh and object, so one BLAS and one TLAS
+    /// instance, numbered as it is added.
+    fn placed_box(scene: &mut Scene, id: u32, name: &str, mat: u32, sx: f32, sy: f32, sz: f32, pos: Vec3) {
+        let m = scene.add_mesh(jolteon_cpu::fixtures::make_box(name, sx, sy, sz));
+        let mut obj = SceneObject::new(id, name, m);
+        obj.set_transform(jolteon_ir::Mat4::from_translation(pos));
+        obj.material_override = Some(mat);
+        scene.objects.push(obj);
+    }
+
+    /// The two frames of one render are one answer: the same radiance, depth and object id in every pixel.
+    fn same_frame(a: &jolteon_cpu::RenderOutput, b: &jolteon_cpu::RenderOutput) -> bool {
+        a.buffers.beauty == b.buffers.beauty && a.buffers.depth == b.buffers.depth && a.buffers.obj_id == b.buffers.obj_id
+    }
+
+    /// The bank of a river as the gist of issue 4 has it, in the engine's own primitives: a bank 80 m by
+    /// 18.4 m whose top is the plane `z = 0` and ends at `y = 4.4`, the river a box 1,400 m by 420 m by
+    /// 0.2 m whose side at the bank is the face `y = 4.4`, 0.03 to 0.23 m below the bank's top, and two
+    /// point lights over the bank, one beside the camera and one 12 m along it. The camera stands on the
+    /// bank as the gist's does. The objects are numbered in the order they are added.
+    fn river_bank(scene: &mut Scene) {
+        let bank = matte(scene, "bank", [0.2, 0.22, 0.12], None);
+        placed_box(scene, 1, "bank", bank, 80.0, 18.4, 0.3, Vec3::new(0.0, -4.8, -0.15));
+        let water = matte(scene, "river", [0.02, 0.03, 0.04], None);
+        placed_box(scene, 2, "river", water, 1400.0, 420.0, 0.2, Vec3::new(0.0, 214.4, -0.13));
+        scene.lights.push(Light::point("lamp", Vec3::new(1.55, 3.8, 1.75), kelvin_to_rgb(2200.0), 150.0, 0.14));
+        scene.lights.push(Light::point("lamp_far", Vec3::new(3.4, 12.0, 1.75), kelvin_to_rgb(2200.0), 70.0, 0.14));
+        scene.camera.pos = Vec3::new(0.0, 0.15, 0.6);
+        scene.camera.target = Vec3::new(0.3, 30.0, 3.0);
+    }
+
+    /// 192x108 at one sample without the denoiser, a sixteenth of the gist's frame, in a black room.
+    fn bank_render_configs() -> [RenderConfig; 2] {
+        [RenderEngineKind::Path, RenderEngineKind::Fast].map(|engine| RenderConfig {
+            width: 192,
+            height: 108,
+            engine,
+            spp: 1,
+            denoise: jolteon_ir::DenoiseMode::Off,
+            strict: false,
+            seed: 42,
+            ..RenderConfig::default()
+        })
+    }
+
+    /// Every face the hardware hands back is read on its vertices. On the studio's river the shadow rays
+    /// that leave the bank's top toward the lamp beside the camera pass 0.08 m in front of the river box's
+    /// side, a face 1,400 m by 0.2 m, and the intersector handed the face back for them at 0.0003 to
+    /// 0.099 m, where its own distance stands behind the ray's origin, in some builds of the structure
+    /// and not in others: 26 px of the bank at 0.0002 where the lamp gives 0.03, in one file of three.
+    /// Here the lamp alone lights the bank, as at one sample a pixel takes one light and the far one is
+    /// faint on it, and every pixel of the bank is lit in every render; every render gives the one frame,
+    /// in `pt` as in `fast`, each render a new build of the structure. A structure of this size built the
+    /// same way in every process on an M5 Ultra, so this passes on 33f1a36 as well: the fault needed the
+    /// whole set and a second mesh.
+    #[test]
+    fn gpu_river_bank_is_lit_on_every_build_of_the_structure() {
+        let Some(ctx) = test_gpu_context() else { return };
+        for cfg in bank_render_configs() {
+            let mut scene = Scene::default();
+            scene.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
+            river_bank(&mut scene);
+            scene.lights.truncate(1);
+            scene.camera.set_lens_mm(28.0, 36.0, 16.0 / 9.0);
+            let first = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU render of the river bank");
+            let bank: Vec<usize> = (0..192 * 108).filter(|&i| first.buffers.obj_id[i] == 1).collect();
+            assert!(bank.len() > 3500, "{:?}: the bank covers {} px", cfg.engine, bank.len());
+            assert!(first.buffers.obj_id.contains(&2), "{:?}: the river is in the frame", cfg.engine);
+            let least = bank.iter().map(|&i| first.buffers.beauty[i].luminance()).fold(f32::INFINITY, f32::min);
+            assert!(least > 0.004, "{:?}: the least lit pixel of the bank {least:.5}", cfg.engine);
+            for _ in 0..15 {
+                let out = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU render of the river bank");
+                assert!(same_frame(&first, &out), "{:?}: a frame differs from the first on another build of the structure", cfg.engine);
+            }
+        }
+    }
+
+    /// The two rays of issue 4 as the camera's own, in `pt` as in `fast`, on every build. The bounce ray
+    /// of (513, 180) leaves a point 0.9 m above the bank, meets the bank's top 1.6097 m along it and the
+    /// river's side face under the bank's edge 0.17 m further; the intersector handed the face back at
+    /// 1.5852, before the bank, in 23 of 32 processes. The shadow ray of (876, 342) leaves the bank's top
+    /// 0.0002 m up and away from that face, which the intersector handed back at 0.0003 m in 2 of 64: it
+    /// meets the sky. The camera stands at each ray's origin and looks along it, and the ray through the
+    /// centre pixel is the ray. The same small structure as above: this passes on 33f1a36 too.
+    #[test]
+    fn gpu_the_two_rays_of_issue_4_meet_the_bank_and_the_sky_on_every_build() {
+        use jolteon_ir::Vec3;
+        let Some(ctx) = test_gpu_context() else { return };
+        let (bounce_o, bounce_d) = (
+            Vec3::new(-1.65122032, 3.37694454, 0.915786684),
+            Vec3::new(0.588049352, 0.574931204, -0.568904281),
+        );
+        let (shadow_o, shadow_d) = (
+            Vec3::new(-1.09001696, 4.38253832, 0.000199994727),
+            Vec3::new(0.819618046, -0.220358759, 0.528836787),
+        );
+        for cfg in tie_render_configs() {
+            for (name, origin, dir, object, depth) in [
+                ("the bounce ray", bounce_o, bounce_d, 1u32, Some(1.60974f32)),
+                ("the shadow ray", shadow_o, shadow_d, 0u32, None),
+            ] {
+                let mut scene = Scene::default();
+                scene.env.preset = jolteon_ir::EnvPreset::Solid(Vec3::ZERO);
+                river_bank(&mut scene);
+                scene.lights.clear();
+                scene.camera.pos = origin;
+                scene.camera.target = origin + dir * 10.0;
+                scene.camera.up = Vec3::Z;
+                scene.camera.fov_y_deg = 2.0;
+                scene.camera.z_near = 1e-4;
+                for _ in 0..8 {
+                    let out = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU render of a ray of issue 4");
+                    let centre = 31 * 63 + 31;
+                    assert_eq!(out.buffers.obj_id[centre], object, "{:?}, {name}: the centre pixel meets object {}", cfg.engine, out.buffers.obj_id[centre]);
+                    if let Some(depth) = depth {
+                        assert!((out.buffers.depth[centre] - depth).abs() < 2e-4, "{:?}, {name}: the bank is met at its own distance, got {}", cfg.engine, out.buffers.depth[centre]);
+                    }
+                    for (x, y) in [(20, 31), (42, 31), (31, 20), (31, 42), (8, 8), (54, 54)] {
+                        assert_eq!(out.buffers.obj_id[y * 63 + x], object, "{:?}, {name}: pixel ({x}, {y}) meets object {}", cfg.engine, out.buffers.obj_id[y * 63 + x]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A cut-out decal a tenth, a fifth and a hundredth of a millimetre before a wall: the wall is seen
+    /// whole behind it, in `pt` as in `fast`, on every build. The decal is a square a metre across at five
+    /// metres, 289 px, and the wall two metres across covers 1,225 px. Before the rule the step past the
+    /// decal was 1e-4 m, and at a fifth and a hundredth of a millimetre the sky showed through the 289 px
+    /// of its footprint: the decal is a face the ray passes, and it is read whole with the wall behind it.
+    #[test]
+    fn gpu_a_cut_out_decal_a_tenth_of_a_millimetre_before_its_wall() {
+        let Some(ctx) = test_gpu_context() else { return };
+        for cfg in tie_render_configs() {
+            for proud in [1e-4f32, 2e-5, 1e-5] {
+                let mut scene = Scene::default();
+                facing_camera(&mut scene);
+                let wall = matte(&mut scene, "wall", [0.8; 3], None);
+                let decal = matte(&mut scene, "decal", [0.8, 0.1, 0.1], Some(0.0));
+                facing_square(&mut scene, 1, "wall", wall, 2.0, 5.0, 0.0);
+                facing_square(&mut scene, 2, "decal", decal, 1.0, 5.0 - proud, 0.0);
+                for _ in 0..4 {
+                    let out = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU render of a cut-out decal on a wall");
+                    assert_eq!(pixels_of(&out, 2), 0, "{:?}, decal {proud:.0e} m before the wall: the decal is seen", cfg.engine);
+                    assert!(pixels_of(&out, 1) >= 1220, "{:?}, decal {proud:.0e} m before the wall: the wall covers {} px", cfg.engine, pixels_of(&out, 1));
+                    for y in 14..49 {
+                        for x in 14..49 {
+                            assert_eq!(out.buffers.obj_id[y * 63 + x], 1, "{:?}, decal {proud:.0e} m before the wall: pixel ({x}, {y}) meets object {}, not the wall", cfg.engine, out.buffers.obj_id[y * 63 + x]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Nothing is given up at a count short of a blocker. Nine squares under a mask and cut out whole
+    /// stand between a lamp and the floor, each at its own distance, and a tenth behind them is whole:
+    /// the floor under them is in shadow, in `pt` as in `fast`, on every build. Each cut-out square is a
+    /// window the shadow passes before the tenth is read. Before the rule eight steps ended the search.
+    #[test]
+    fn gpu_a_shadow_is_read_past_nine_faces_it_passes() {
+        use jolteon_cpu::fixtures::make_plane;
+        use jolteon_ir::Mat4;
+        let Some(ctx) = test_gpu_context() else { return };
+        for cfg in tie_render_configs() {
+            let mut scene = Scene::default();
+            facing_camera(&mut scene);
+            scene.camera.pos = Vec3::new(0.0, -3.0, 2.0);
+            scene.camera.target = Vec3::ZERO;
+            scene.camera.fov_y_deg = 40.0;
+            let floor_mat = matte(&mut scene, "floor", [0.8; 3], None);
+            let m = scene.add_mesh(make_plane("floor", 6.0));
+            let mut floor = SceneObject::new(10, "floor", m);
+            floor.material_override = Some(floor_mat);
+            scene.objects.push(floor);
+            scene.lights.push(Light::area_rect(
+                "lamp",
+                Vec3::new(0.0, 0.0, 6.0),
+                Vec3::ZERO,
+                0.2,
+                0.2,
+                Vec3::ONE,
+                300.0,
+            ));
+            let lit = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU render of the lit floor").buffers.beauty[31 * 63 + 31].luminance() as f64;
+            assert!(lit > 0.05, "{:?}: the floor under the lamp is lit, got {lit:.4}", cfg.engine);
+            let cut_out = matte(&mut scene, "cut_out", [0.8; 3], Some(0.0));
+            let whole = matte(&mut scene, "whole", [0.8; 3], Some(1.0));
+            for (id, name, mat, z) in (0..9).map(|i| (1 + i as u32, "cut_out", cut_out, 2.6 + 0.2 * i as f32)).chain([(10u32, "whole", whole, 4.5f32)]) {
+                let m = scene.add_mesh(make_plane(name, 1.0));
+                let mut obj = SceneObject::new(id, name, m);
+                obj.set_transform(Mat4::from_translation(Vec3::new(0.0, 0.0, z)));
+                obj.material_override = Some(mat);
+                scene.objects.push(obj);
+            }
+            for _ in 0..8 {
+                let out = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU render of the floor under nine cut-out squares and a whole one");
+                let shadowed = out.buffers.beauty[31 * 63 + 31].luminance() as f64;
+                assert!(
+                    shadowed < lit * 0.02,
+                    "{:?}: the floor under nine cut-out squares and a whole one is in shadow, got {shadowed:.4} against {lit:.4} lit",
+                    cfg.engine
+                );
+            }
+        }
+    }
+
+    /// The faces the hardware hands back are ordered by their own distances, and a step past a window of
+    /// them loses nothing at its edge: a whole square one, two, four, ten and a hundred ulp behind a
+    /// cut-out one is seen through to, in `pt` as in `fast`, on every build. Before, the step past a
+    /// masked face was 1e-4 m, some two hundred ulp at five metres, and the square was lost behind it from
+    /// three ulp on.
+    #[test]
+    fn gpu_a_face_a_few_ulp_behind_a_cut_out_one_is_seen() {
+        let Some(ctx) = test_gpu_context() else { return };
+        const Y: f32 = 5.0;
+        for cfg in tie_render_configs() {
+            for ulp in [1u32, 2, 4, 10, 100] {
+                let mut scene = Scene::default();
+                facing_camera(&mut scene);
+                let whole = matte(&mut scene, "whole", [0.1, 0.8, 0.1], None);
+                let cut_out = matte(&mut scene, "cut_out", [0.8, 0.1, 0.8], Some(0.0));
+                facing_square(&mut scene, 1, "cut_out", cut_out, 1.0, Y, 0.0);
+                facing_square(&mut scene, 2, "whole", whole, 1.0, f32::from_bits(Y.to_bits() + ulp), 0.0);
+                for _ in 0..4 {
+                    let out = render_scene_gpu(&ctx, &scene, &cfg).expect("GPU render of a whole square behind a cut-out one");
+                    assert_eq!(pixels_of(&out, 1), 0, "{:?}, {ulp} ulp apart: the cut-out square is seen", cfg.engine);
+                    assert!(pixels_of(&out, 2) >= 280, "{:?}, {ulp} ulp apart: the whole square covers {} px", cfg.engine, pixels_of(&out, 2));
+                }
+            }
+        }
+    }
+
 }
