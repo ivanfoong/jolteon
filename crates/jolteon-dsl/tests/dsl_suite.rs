@@ -490,3 +490,66 @@ fn focus_sets_and_clears_the_question_focus() {
     ok(&mut sess, r#"render(engine="pt", spp=8, adaptive=0)"#);
     assert_eq!(sess.config.adaptive_threshold, 0.0);
 }
+
+#[test]
+fn png_routes_stream_only_pt_frames_that_bands_can_render() {
+    use jolteon_cpu::encode::decode_png_rgba;
+    let pixels = |png: &[u8]| decode_png_rgba(png).expect("PNG decodes").2;
+    let dir = std::env::temp_dir().join(format!("jolteon-dsl-stream-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let base = r#"
+        ball = sphere(0.5, z0=0.5) | mat("ball", base=(0.8, 0.2, 0.1), rough=0.3)
+        env("studio_soft")
+        camera(pos=(0, -4, 1.2), target=(0, 0, 0.5))
+    "#;
+    // 2048x1025 is over 2 MP.
+    let bands = r#"render(engine="pt", res=(2048, 1025), spp=2, denoise="off", bloom=0, strict=false)"#;
+    // `eval --out` takes `eval_to_png_auto`; the MCP `export` tool probes, then calls `export_png_to_path`.
+    let write = |tool: &str, script: &str, out: &std::path::Path| -> Session {
+        let mut session = Session::new();
+        match tool {
+            "eval" => {
+                let res = session.eval_to_png_auto(script, false, out).expect("eval_to_png_auto succeeds");
+                assert!(res.rendered, "{}", res.summary);
+            }
+            _ => {
+                let probed = session.eval_probe(script, false);
+                assert!(!probed.rendered && probed.ok, "{}", probed.summary);
+                assert!(session.last_render.is_none());
+                session.export_png_to_path(out).expect("export_png_to_path succeeds");
+            }
+        }
+        session
+    };
+    for tool in ["eval", "export"] {
+        // A frame in bands leaves no whole-frame render behind; a held one does.
+        for (i, (lines, streams)) in [
+            (bands, true),
+            (r#"render(engine="pt", res=(2048, 1025), spp=2, denoise="fast", bloom=0, strict=false)"#, false),
+            (r#"render(engine="pt", res=(2048, 1025), spp=2, denoise="off", auto_ev=true, strict=false)"#, false),
+            (r#"render(engine="pt", res=(2048, 1025), spp=2, denoise="off", strict=false)"#, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let script = format!("{base}\n{lines}");
+            let out = dir.join(format!("{tool}-{i}.png"));
+            let mut session = write(tool, &script, &out);
+            assert_eq!(session.last_render.is_none(), streams, "{tool}: {lines}");
+            if streams {
+                let file = pixels(&std::fs::read(&out).unwrap());
+                assert!(file == pixels(&session.export_png()), "{tool}: the bands did not draw the whole-frame picture");
+            }
+        }
+        // The bands draw every pixel at full spp, so a focused frame is held: its file is the focused picture.
+        let focused = format!("{base}\nfocus(parts=\"ball\", context_spp=1)\n{bands}");
+        let out = dir.join(format!("{tool}-focus.png"));
+        let session = write(tool, &focused, &out);
+        assert!(session.last_render.is_some(), "{tool}: a focused frame streamed");
+        let plain = dir.join(format!("{tool}-plain.png"));
+        write(tool, &format!("{base}\n{bands}"), &plain);
+        let file = pixels(&std::fs::read(&out).unwrap());
+        assert!(file != pixels(&std::fs::read(&plain).unwrap()), "{tool}: the focused export is the unfocused picture");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
